@@ -1,121 +1,77 @@
+import 'package:collection/collection.dart';
+import 'package:file_selector/file_selector.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:mokairos_bridge/mokairos_bridge.dart';
+import 'package:mokairos_protocol/mokairos_protocol.dart';
+import 'package:mokairos_ui/mokairos_ui.dart';
+import 'package:path/path.dart' as path;
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:uuid/uuid.dart';
+import 'package:window_manager/window_manager.dart';
 
-void main() {
+const _smoke = bool.fromEnvironment('MOKAIROS_DEPS_SMOKE');
+
+/// 探针启动时初始化桌面窗口插件；默认启动页无需访问原生窗口。
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  if (_smoke) {
+    await _probeDependencies();
+  }
   runApp(const MyApp());
+}
+
+/// 走一遍平台插件与基础库的公开接口，保留正常启动路径的最小开销。
+Future<void> _probeDependencies() async {
+  const fileType = XTypeGroup(label: 'MoKairos', extensions: ['mkui']);
+  final container = ProviderContainer();
+  try {
+    final extension = container.read(
+      Provider((_) => fileType.extensions?.firstOrNull),
+    );
+    final filename = path.setExtension(const Uuid().v4(), '.$extension');
+    final route = GoRoute(path: '/', builder: (_, _) => const MyApp());
+    final preference = await SharedPreferencesAsync().getBool(
+      'mokairos.m0.probe',
+    );
+    final bridgeValue = await probeBridgeInt64();
+    debugPrint('M0 probe: ${route.path} $filename $preference $bridgeValue');
+    probeDesktopWindow(() => WindowManager.instance.getCurrent()?.title);
+  } finally {
+    container.dispose();
+  }
+}
+
+/// Web 没有原生窗口。延迟读取以确保 Web 不会初始化桌面 FFI。
+void probeDesktopWindow(String? Function() readTitle) {
+  if (!kIsWeb) {
+    debugPrint('M0 window: ${readTitle()}');
+  }
 }
 
 class MyApp extends StatelessWidget {
   const MyApp({super.key});
 
-  // This widget is the root of your application.
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'Flutter Demo',
+      title: 'MoKairos Studio',
       theme: ThemeData(
-        // This is the theme of your application.
-        //
-        // TRY THIS: Try running your application with "flutter run". You'll see
-        // the application has a purple toolbar. Then, without quitting the app,
-        // try changing the seedColor in the colorScheme below to Colors.green
-        // and then invoke "hot reload" (save your changes or press the "hot
-        // reload" button in a Flutter-supported IDE, or press "r" if you used
-        // the command line to start the app).
-        //
-        // Notice that the counter didn't reset back to zero; the application
-        // state is not lost during the reload. To reset the state, use hot
-        // restart instead.
-        //
-        // This works for code too, not just values: Most code changes can be
-        // tested with just a hot reload.
-        colorScheme: .fromSeed(seedColor: Colors.deepPurple),
+        brightness: Brightness.dark,
+        colorSchemeSeed: const Color(0xFF00D4FF),
       ),
-      home: const MyHomePage(title: 'Flutter Demo Home Page'),
-    );
-  }
-}
-
-class MyHomePage extends StatefulWidget {
-  const MyHomePage({super.key, required this.title});
-
-  // This widget is the home page of your application. It is stateful, meaning
-  // that it has a State object (defined below) that contains fields that affect
-  // how it looks.
-
-  // This class is the configuration for the state. It holds the values (in this
-  // case the title) provided by the parent (in this case the App widget) and
-  // used by the build method of the State. Fields in a Widget subclass are
-  // always marked "final".
-
-  final String title;
-
-  @override
-  State<MyHomePage> createState() => _MyHomePageState();
-}
-
-class _MyHomePageState extends State<MyHomePage> {
-  int _counter = 0;
-
-  void _incrementCounter() {
-    setState(() {
-      // This call to setState tells the Flutter framework that something has
-      // changed in this State, which causes it to rerun the build method below
-      // so that the display can reflect the updated values. If we changed
-      // _counter without calling setState(), then the build method would not be
-      // called again, and so nothing would appear to happen.
-      _counter++;
-    });
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    // This method is rerun every time setState is called, for instance as done
-    // by the _incrementCounter method above.
-    //
-    // The Flutter framework has been optimized to make rerunning build methods
-    // fast, so that you can just rebuild anything that needs updating rather
-    // than having to individually change instances of widgets.
-    return Scaffold(
-      appBar: AppBar(
-        // TRY THIS: Try changing the color here to a specific color (to
-        // Colors.amber, perhaps?) and trigger a hot reload to see the AppBar
-        // change color while the other colors stay the same.
-        backgroundColor: Theme.of(context).colorScheme.inversePrimary,
-        // Here we take the value from the MyHomePage object that was created by
-        // the App.build method, and use it to set our appbar title.
-        title: Text(widget.title),
-      ),
-      body: Center(
-        // Center is a layout widget. It takes a single child and positions it
-        // in the middle of the parent.
-        child: Column(
-          // Column is also a layout widget. It takes a list of children and
-          // arranges them vertically. By default, it sizes itself to fit its
-          // children horizontally, and tries to be as tall as its parent.
-          //
-          // Column has various properties to control how it sizes itself and
-          // how it positions its children. Here we use mainAxisAlignment to
-          // center the children vertically; the main axis here is the vertical
-          // axis because Columns are vertical (the cross axis would be
-          // horizontal).
-          //
-          // TRY THIS: Invoke "debug painting" (choose the "Toggle Debug Paint"
-          // action in the IDE, or press "p" in the console), to see the
-          // wireframe for each widget.
-          mainAxisAlignment: .center,
-          children: [
-            const Text('You have pushed the button this many times:'),
-            Text(
-              '$_counter',
-              style: Theme.of(context).textTheme.headlineMedium,
-            ),
-          ],
-        ),
-      ),
-      floatingActionButton: FloatingActionButton(
-        onPressed: _incrementCounter,
-        tooltip: 'Increment',
-        child: const Icon(Icons.add),
+      home: const Scaffold(
+        body: _smoke
+            ? MkDependencySmokePanel()
+            : Center(
+                child: Text(
+                  'MoKairos Studio · M0\n$rmCanvasWidth × $rmCanvasHeight',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontFamily: 'JetBrainsMono', fontSize: 24),
+                ),
+              ),
       ),
     );
   }
