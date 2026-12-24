@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { toast } from "@/components/ui/toast";
 import { exportCmakeModule, exportGeneratedSources } from "@/services/codegenService";
@@ -8,15 +8,30 @@ import { useCodegenStore } from "@/stores/useCodegenStore";
 import { useDocumentStore } from "@/stores/useDocumentStore";
 import { useProjectStore } from "@/stores/useProjectStore";
 
-/**
- * .mkui 打包、MoKairosUI.cmake 导出与 C/C++ 源码目录直出编排 Hook
- */
+function currentMkuiName() {
+  const filePath = useProjectStore.getState().filePath;
+  return filePath?.replace(/\\/g, "/").split("/").pop() || `${useDocumentStore.getState().doc.name || "design"}.mkui`;
+}
+
+function canExport() {
+  const state = useCodegenStore.getState();
+  return !state.blockedProfile && state.previewStatus === "ready" &&
+    Object.keys(state.previewFiles).length > 0 && !state.previewDiagnostics.some((d) => d.severity === "error");
+}
 
 export function useCodegenExport() {
   const [busy, setBusy] = useState(false);
   const [lastCmakeSnippet, setLastCmakeSnippet] = useState<string>("");
   const [lastCmakePath, setLastCmakePath] = useState<string>("");
   const [lastSourcesDir, setLastSourcesDir] = useState<string>("");
+  const [lastCustomPath, setLastCustomPath] = useState<string>();
+  const libraryKey = useCodegenStore((s) => JSON.stringify([s.profile.prefix, ...s.profile.libraries]));
+  const projectPath = useProjectStore((s) => s.filePath);
+  const projectName = useDocumentStore((s) => s.doc.name);
+  useEffect(() => {
+    setLastCmakeSnippet("");
+    setLastCmakePath("");
+  }, [libraryKey, projectPath, projectName]);
 
   const handleSaveMkui = async () => {
     setBusy(true);
@@ -32,26 +47,25 @@ export function useCodegenExport() {
       toast.warn("请在 Tauri 桌面端导出本地 MoKairosUI.cmake 文件");
       return;
     }
-    const dir = await open({
-      directory: true,
-      multiple: false,
-      title: "选择导出 MoKairosUI.cmake 的目录（通常为整车工程 cmake/）",
-    });
-    if (typeof dir !== "string" || !dir) return;
-
+    if (!canExport()) return;
     setBusy(true);
     try {
-      const doc = useDocumentStore.getState().doc;
-      const filePath = useProjectStore.getState().filePath;
-      const prefix = useCodegenStore.getState().profile.prefix;
-      const mkuiName = filePath
-        ? filePath.replace(/\\/g, "/").split("/").pop() || `${doc.name}.mkui`
-        : `${doc.name || "ui"}.mkui`;
+      const dir = await open({
+        directory: true,
+        multiple: false,
+        title: "选择导出 MoKairosUI.cmake 的目录（通常为整车工程 cmake/）",
+      });
+      if (typeof dir !== "string" || !dir || !canExport()) return;
+      const profile = useCodegenStore.getState().profile;
+      const { prefix, libraries } = profile;
+      const mkuiName = currentMkuiName();
       const res = await exportCmakeModule({
         targetDir: dir,
         mkuiFileName: `ui/${mkuiName}`,
         prefix,
+        libraries,
       });
+      if (useCodegenStore.getState().profile !== profile || currentMkuiName() !== mkuiName) return;
       setLastCmakePath(res.cmakePath);
       setLastCmakeSnippet(res.snippet);
       toast.success("已导出 MoKairosUI.cmake", { description: res.cmakePath });
@@ -69,21 +83,18 @@ export function useCodegenExport() {
       toast.warn("请在 Tauri 桌面端导出 C/C++ 源码目录");
       return;
     }
-    const dir = await open({
-      directory: true,
-      multiple: false,
-      title: "选择导出 C/C++ UI 源码的目标目录",
-    });
-    if (typeof dir !== "string" || !dir) return;
-
+    if (!canExport()) return;
     setBusy(true);
     try {
+      const dir = await open({
+        directory: true,
+        multiple: false,
+        title: "选择导出根目录（将同步并清理其下的 generated/）",
+      });
+      if (typeof dir !== "string" || !dir || !canExport()) return;
       const doc = useDocumentStore.getState().doc;
-      const filePath = useProjectStore.getState().filePath;
       const bundle = useCodegenStore.getState().toBundle();
-      const mkuiName = filePath
-        ? filePath.replace(/\\/g, "/").split("/").pop() || `${doc.name}.mkui`
-        : `${doc.name || "design"}.mkui`;
+      const mkuiName = currentMkuiName();
       const res = await exportGeneratedSources({
         document: doc,
         codegen: bundle,
@@ -91,12 +102,10 @@ export function useCodegenExport() {
         includeCustomScaffold,
         mkuiName,
       });
-      setLastSourcesDir(res.targetDir);
-      toast.success(`已导出 ${res.writtenFiles.length} 个 UI 源码文件`, {
-        description: includeCustomScaffold
-          ? `${res.targetDir}（含 generated/ 与 custom/）`
-          : res.targetDir,
-      });
+      const output = `${res.targetDir.replace(/[\\/]+$/, "")}/generated/`;
+      setLastSourcesDir(output);
+      setLastCustomPath(res.customScaffoldPath);
+      toast.success(`已导出 ${res.writtenFiles.length} 个 UI 源码文件`, { description: output });
     } catch (err) {
       toast.error("导出源码失败", {
         description: err instanceof Error ? err.message : String(err),
@@ -111,6 +120,7 @@ export function useCodegenExport() {
     lastCmakeSnippet,
     lastCmakePath,
     lastSourcesDir,
+    lastCustomPath,
     handleSaveMkui,
     handleExportCmake,
     handleExportSources,
