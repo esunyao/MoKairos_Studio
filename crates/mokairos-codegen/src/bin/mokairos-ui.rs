@@ -4,7 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::json;
 
 use mokairos_codegen::archive::unpack::open_mkui_archive;
@@ -40,49 +40,47 @@ enum OutputFormat {
     Cmake,
 }
 
+#[derive(Args)]
+struct Inputs {
+    #[arg(long)]
+    mkui: PathBuf,
+    #[arg(long)]
+    profile: Option<PathBuf>,
+    #[arg(long)]
+    base_lib: Option<PathBuf>,
+    #[arg(long, value_delimiter = ',')]
+    frames: Option<Vec<String>>,
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// 生成全部 C/C++ UI 源码文件
     Generate {
-        #[arg(long)]
-        mkui: PathBuf,
+        #[command(flatten)]
+        inputs: Inputs,
         #[arg(long)]
         out: PathBuf,
-        #[arg(long)]
-        profile: Option<PathBuf>,
-        #[arg(long)]
-        base_lib: Option<PathBuf>,
-        #[arg(long, value_delimiter = ',')]
-        frames: Option<Vec<String>>,
         #[arg(long)]
         stamp: Option<PathBuf>,
     },
     /// 仅在目标文件不存在时创建 custom/ 骨架（绝不覆盖已有文件）
     Scaffold {
-        #[arg(long)]
-        mkui: PathBuf,
+        #[command(flatten)]
+        inputs: Inputs,
         #[arg(long)]
         custom_dir: PathBuf,
-        #[arg(long)]
-        profile: Option<PathBuf>,
-        #[arg(long)]
-        base_lib: Option<PathBuf>,
     },
     /// 输出将要生成的文件清单（供 CMake 配置期使用）
     ListOutputs {
-        #[arg(long)]
-        mkui: PathBuf,
-        #[arg(long)]
-        profile: Option<PathBuf>,
+        #[command(flatten)]
+        inputs: Inputs,
         #[arg(long, value_enum, default_value_t = OutputFormat::Lines)]
         format: OutputFormat,
     },
     /// 运行协议预检、配置校验与节点图检查（不写文件）
     Check {
-        #[arg(long)]
-        mkui: PathBuf,
-        #[arg(long)]
-        profile: Option<PathBuf>,
+        #[command(flatten)]
+        inputs: Inputs,
         #[arg(long)]
         json: bool,
     },
@@ -98,18 +96,20 @@ enum Commands {
 }
 
 fn load_inputs(
-    mkui_path: &PathBuf,
-    profile_path: Option<&PathBuf>,
-    base_lib: Option<&PathBuf>,
-    frames: Option<Vec<String>>,
-) -> Result<(mokairos_codegen::model::MkuiDocument, CodegenBundle, GenerateOptions), AppError> {
-    let opened = open_mkui_archive(mkui_path)?;
+    inputs: Inputs,
+) -> Result<
+    (
+        mokairos_codegen::model::MkuiDocument,
+        CodegenBundle,
+        GenerateOptions,
+    ),
+    AppError,
+> {
+    let opened = open_mkui_archive(&inputs.mkui)?;
     let bundle = opened.codegen.unwrap_or_default();
-    let profile_override = match profile_path {
-        Some(p) => Some(fs::read_to_string(p)?),
-        None => None,
-    };
-    let mkui_name = mkui_path
+    let profile_override = inputs.profile.map(fs::read_to_string).transpose()?;
+    let mkui_name = inputs
+        .mkui
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("design.mkui")
@@ -117,8 +117,8 @@ fn load_inputs(
     let opts = GenerateOptions {
         mkui_name,
         profile_override,
-        base_lib_dir: base_lib.cloned(),
-        frames_override: frames,
+        base_lib_dir: inputs.base_lib,
+        frames_override: inputs.frames,
     };
     Ok((opened.document, bundle, opts))
 }
@@ -130,7 +130,7 @@ fn run() -> Result<u8, AppError> {
         if cli.json {
             let info = json!({
                 "version": env!("CARGO_PKG_VERSION"),
-                "profile_schema": [1],
+                "profile_schema": [1, 2],
                 "base_lib": "official-1"
             });
             println!("{info}");
@@ -145,40 +145,58 @@ fn run() -> Result<u8, AppError> {
         return Ok(2);
     };
 
-    match cmd {
-        Commands::Generate {
-            mkui,
+    // 清单、预检、生成、骨架均使用相同的输入与诊断，失败时不触碰输出目录。
+    enum Action {
+        Generate(PathBuf, Option<PathBuf>),
+        Scaffold(PathBuf),
+        ListOutputs(OutputFormat),
+        Check { json: bool },
+    }
+    let (inputs, action) = match cmd {
+        Commands::Generate { inputs, out, stamp } => (inputs, Action::Generate(out, stamp)),
+        Commands::Scaffold { inputs, custom_dir } => (inputs, Action::Scaffold(custom_dir)),
+        Commands::ListOutputs { inputs, format } => (inputs, Action::ListOutputs(format)),
+        Commands::Check { inputs, json } => (inputs, Action::Check { json }),
+        Commands::ExportCmake {
             out,
-            profile,
-            base_lib,
-            frames,
-            stamp,
+            version,
+            base_url,
         } => {
-            let mkui_label = mkui.display().to_string();
-            let (doc, bundle, opts) = load_inputs(&mkui, profile.as_ref(), base_lib.as_ref(), frames)?;
-            let generated = render_project(&doc, &bundle, &opts)?;
-            let mut has_err = false;
-            for d in &generated.diagnostics {
-                eprintln!("{}", d.format_cli(&mkui_label));
-                if d.is_error() {
-                    has_err = true;
-                }
-            }
-            if has_err {
-                return Ok(2);
-            }
+            let content = render_cmake_module(&CmakeExportOptions {
+                version,
+                base_url,
+                ..Default::default()
+            })?;
+            write_if_changed(&out, &content)?;
+            return Ok(0);
+        }
+    };
+    let mkui_label = inputs.mkui.display().to_string();
+    let (doc, bundle, opts) = load_inputs(inputs)?;
+    let generated = render_project(&doc, &bundle, &opts)?;
+    if matches!(action, Action::Check { json: true }) {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "diagnostics": generated.diagnostics
+            }))?
+        );
+    } else {
+        for d in &generated.diagnostics {
+            eprintln!("{}", d.format_cli(&mkui_label));
+        }
+    }
+    if generated.diagnostics.iter().any(|d| d.is_error()) {
+        return Ok(2);
+    }
+
+    match action {
+        Action::Generate(out, stamp) => {
             let stamp_path = stamp.unwrap_or_else(|| out.join(&generated.stamp_rel_path));
             write_generated_to_dir(&generated, &out, Some(&stamp_path))?;
             Ok(0)
         }
-        Commands::Scaffold {
-            mkui,
-            custom_dir,
-            profile,
-            base_lib,
-        } => {
-            let (doc, bundle, opts) = load_inputs(&mkui, profile.as_ref(), base_lib.as_ref(), None)?;
-            let _ = doc;
+        Action::Scaffold(custom_dir) => {
             scaffold_custom_dir(
                 &bundle,
                 opts.profile_override.as_deref(),
@@ -187,13 +205,7 @@ fn run() -> Result<u8, AppError> {
             )?;
             Ok(0)
         }
-        Commands::ListOutputs {
-            mkui,
-            profile,
-            format,
-        } => {
-            let (doc, bundle, opts) = load_inputs(&mkui, profile.as_ref(), None, None)?;
-            let generated = render_project(&doc, &bundle, &opts)?;
+        Action::ListOutputs(format) => {
             let mut all = generated.output_list;
             all.push(generated.stamp_rel_path);
             all.sort();
@@ -209,42 +221,7 @@ fn run() -> Result<u8, AppError> {
             }
             Ok(0)
         }
-        Commands::Check {
-            mkui,
-            profile,
-            json,
-        } => {
-            let mkui_label = mkui.display().to_string();
-            let (doc, bundle, opts) = load_inputs(&mkui, profile.as_ref(), None, None)?;
-            let generated = render_project(&doc, &bundle, &opts)?;
-            let has_err = generated.diagnostics.iter().any(|d| d.is_error());
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "diagnostics": generated.diagnostics
-                    }))?
-                );
-            } else {
-                for d in &generated.diagnostics {
-                    eprintln!("{}", d.format_cli(&mkui_label));
-                }
-            }
-            Ok(if has_err { 2 } else { 0 })
-        }
-        Commands::ExportCmake {
-            out,
-            version,
-            base_url,
-        } => {
-            let content = render_cmake_module(&CmakeExportOptions {
-                version,
-                base_url,
-                ..Default::default()
-            })?;
-            write_if_changed(&out, &content)?;
-            Ok(0)
-        }
+        Action::Check { .. } => Ok(0),
     }
 }
 
@@ -253,7 +230,11 @@ fn main() -> ExitCode {
         Ok(code) => ExitCode::from(code),
         Err(err) => {
             let code = match err {
-                AppError::Io(_) | AppError::Zip(_) | AppError::InvalidArchive(_) | AppError::SecurityViolation(_) | AppError::NotFound(_) => 3,
+                AppError::Io(_)
+                | AppError::Zip(_)
+                | AppError::InvalidArchive(_)
+                | AppError::SecurityViolation(_)
+                | AppError::NotFound(_) => 3,
                 AppError::Profile(_) | AppError::TomlDecode(_) | AppError::Codegen(_) => 2,
                 _ => 1,
             };
