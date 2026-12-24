@@ -2,8 +2,6 @@ import { invokeCommand, isTauriRuntime } from "./tauriBridge";
 import {
   BUILTIN_PRESETS_FALLBACK,
   parseCFileFallback,
-  upsertCodeNodeFallback,
-  validateProfileLightweight,
 } from "@/domain/codegen/profileSerializer";
 import type { MkuiDocument } from "@/domain/protocol/types";
 import type {
@@ -12,8 +10,6 @@ import type {
   CodegenPresetInfo,
   CodegenPreviewResult,
   CodegenProfile,
-  CodeNodeUpsertResult,
-  CodeNodeUpsertSpec,
   ExportCmakeResult,
   ExportSourcesResult,
   ParsedCodeFile,
@@ -30,16 +26,31 @@ export async function loadCodegenPresets(): Promise<CodegenPresetInfo[]> {
   return invokeCommand<CodegenPresetInfo[]>("codegen_load_presets");
 }
 
-export async function parseCodegenProfile(profileToml: string): Promise<CodegenProfile | null> {
+export async function parseCodegenProfile(
+  profileToml: string,
+  document: MkuiDocument,
+  codeFiles: Record<string, string>,
+): Promise<CodegenProfile | null> {
   if (!isTauriRuntime()) {
     return null;
   }
-  return invokeCommand<CodegenProfile>("codegen_parse_profile", { profileToml });
+  const profile = await invokeCommand<CodegenProfile>("codegen_parse_profile", { profileToml, document, codeFiles });
+  // 旧 TOML 省略 params 时，Rust 的 serde_json::Value 缺省为 null。
+  for (const graph of Object.values(profile.flows)) {
+    for (const node of graph.nodes) node.params ??= {};
+  }
+  return profile;
 }
 
 export async function loadBuiltinBaseLib(): Promise<Record<string, string>> {
   if (!isTauriRuntime()) {
-    return {};
+    // 浏览器只展示真实内置模板，不模拟 Rust 渲染结果。
+    const templates = import.meta.glob<string>("../../crates/mokairos-codegen/templates/official/*.j2", {
+      query: "?raw", import: "default",
+    });
+    return Object.fromEntries(await Promise.all(Object.entries(templates).map(async ([path, load]) => [
+      path.slice(path.lastIndexOf("/") + 1), await load(),
+    ])));
   }
   return invokeCommand<Record<string, string>>("codegen_load_builtin_base_lib");
 }
@@ -49,12 +60,6 @@ export async function validateCodegenProfile(
   document: MkuiDocument,
   codeFiles: Record<string, string>,
 ): Promise<CodegenDiagnostic[]> {
-  if (!isTauriRuntime()) {
-    void profileToml;
-    void document;
-    void codeFiles;
-    return validateProfileLightweight(BUILTIN_PRESETS_FALLBACK[0].profile);
-  }
   return invokeCommand<CodegenDiagnostic[]>("codegen_validate_profile", {
     profileToml,
     document,
@@ -92,27 +97,11 @@ export async function parseCodegenFile(
   });
 }
 
-export async function upsertCodeNodeFunction(
-  path: string,
-  content: string,
-  prefix: string,
-  spec: CodeNodeUpsertSpec,
-): Promise<CodeNodeUpsertResult> {
-  if (!isTauriRuntime()) {
-    return upsertCodeNodeFallback(path, content, prefix, spec);
-  }
-  return invokeCommand<CodeNodeUpsertResult>("codegen_upsert_code_node", {
-    path,
-    content,
-    prefix,
-    spec,
-  });
-}
-
 export async function exportCmakeModule(params: {
   targetDir: string;
   mkuiFileName: string;
   prefix: string;
+  libraries: string[];
   version?: string;
   baseUrl?: string;
 }): Promise<ExportCmakeResult> {
