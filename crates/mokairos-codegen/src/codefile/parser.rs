@@ -51,10 +51,7 @@ pub enum CodeBlock {
         preview: String,
     },
     #[serde(rename_all = "camelCase")]
-    Verbatim {
-        start_byte: usize,
-        end_byte: usize,
-    },
+    Verbatim { start_byte: usize, end_byte: usize },
 }
 
 impl CodeBlock {
@@ -128,8 +125,19 @@ fn byte_to_line(src: &str, byte_idx: usize) -> usize {
         + 1
 }
 
-/// 解析单个 C/H 文件为无损有序块列表与函数目录
+/// 只有独立编译的 .c 定义能作为外链函数。其余文件不猜测 C++ 语法。
 pub fn parse_c_file(path: &str, source: &str, prefix: &str) -> ParsedCodeFile {
+    if !path.ends_with(".c") {
+        return ParsedCodeFile {
+            path: path.into(),
+            blocks: vec![CodeBlock::Verbatim {
+                start_byte: 0,
+                end_byte: source.len(),
+            }],
+            functions: Vec::new(),
+            diagnostics: Vec::new(),
+        };
+    }
     let bytes = source.as_bytes();
     let len = bytes.len();
     let mut blocks: Vec<CodeBlock> = Vec::new();
@@ -322,7 +330,9 @@ pub fn parse_c_file(path: &str, source: &str, prefix: &str) -> ParsedCodeFile {
                 // 尝试合并紧邻的前导注释（从末尾的 Verbatim 块中回溯）
                 let doc = attach_leading_doc_comment(&mut blocks, source, &mut func);
                 func.doc_comment = doc;
-                functions.push(func.clone());
+                if !func.return_type.split_whitespace().any(|s| s == "static") {
+                    functions.push(func.clone());
+                }
                 blocks.push(CodeBlock::Function {
                     start_byte: func.start_byte,
                     end_byte: func.end_byte,
@@ -514,7 +524,8 @@ fn parse_function_signature(
     if !is_valid_c_ident(&name) {
         return None;
     }
-    let return_type = normalize_c_type(&before_paren[..name_start]);
+    let declaration = before_paren[..name_start].trim_start();
+    let return_type = normalize_c_type(declaration.strip_prefix("extern ").unwrap_or(declaration));
     if return_type.is_empty() {
         return None;
     }
@@ -548,6 +559,9 @@ fn parse_function_signature(
                     port_type: None,
                 });
                 continue;
+            }
+            if params.iter().any(|arg| arg.name == p_name) {
+                unsupported_reason = Some(format!("参数 `{p_name}` 重复"));
             }
             let port_type = map_c_type_to_port(&p_type, prefix);
             if port_type.is_none() && unsupported_reason.is_none() {
@@ -586,7 +600,11 @@ fn attach_leading_doc_comment(
     source: &str,
     func: &mut CodeFunctionInfo,
 ) -> Option<String> {
-    let Some(CodeBlock::Verbatim { start_byte, end_byte }) = blocks.last_mut() else {
+    let Some(CodeBlock::Verbatim {
+        start_byte,
+        end_byte,
+    }) = blocks.last_mut()
+    else {
         return None;
     };
     if *end_byte != func.start_byte {
@@ -616,10 +634,7 @@ fn attach_leading_doc_comment(
         } else {
             break;
         }
-        let line_start = slice[..line_end]
-            .rfind('\n')
-            .map(|i| i + 1)
-            .unwrap_or(0);
+        let line_start = slice[..line_end].rfind('\n').map(|i| i + 1).unwrap_or(0);
         let line = slice[line_start..line_end].trim();
         if line.starts_with("//") {
             doc_start_rel = Some(line_start);
@@ -628,10 +643,7 @@ fn attach_leading_doc_comment(
         }
         if line.ends_with("*/") {
             if let Some(open_idx) = slice[..line_end].rfind("/*") {
-                let block_line_start = slice[..open_idx]
-                    .rfind('\n')
-                    .map(|i| i + 1)
-                    .unwrap_or(0);
+                let block_line_start = slice[..open_idx].rfind('\n').map(|i| i + 1).unwrap_or(0);
                 if slice[block_line_start..open_idx].trim().is_empty() {
                     doc_start_rel = Some(block_line_start);
                     scan_pos = block_line_start;
@@ -664,7 +676,6 @@ fn attach_leading_doc_comment(
         *end_byte = abs_doc_start;
     }
     func.start_byte = abs_doc_start;
-    func.start_line = byte_to_line(source, abs_doc_start);
 
     if comment_text.is_empty() {
         None
@@ -711,6 +722,22 @@ mod tests {
         assert_eq!(fn_info.params[0].port_type, Some(FlowValueType::Float));
         assert_eq!(fn_info.params[1].port_type, Some(FlowValueType::Bool));
         assert_eq!(fn_info.doc_comment.as_deref(), Some("文档注释"));
+    }
+
+    #[test]
+    fn external_definitions_keep_utf8_signature_positions_and_skip_other_languages() {
+        let src = "static float hidden(void) {return 0;}\n// 电量\nextern float scaled(float raw, float gain, float offset) {return raw*gain+offset;}\n";
+        assert_roundtrip(src);
+        let parsed = parse_c_file("logic/power.c", src, "mk_hud");
+        assert_eq!(parsed.functions.len(), 1);
+        let f = &parsed.functions[0];
+        assert_eq!(f.name, "scaled");
+        assert_eq!(f.start_line, 3);
+        assert!(f.wireable);
+        assert!(src[f.start_byte..f.body_start_byte].ends_with("float offset) "));
+        for file in ["logic/power.h", "adapters/board.cpp", "adapters/board.hpp"] {
+            assert!(parse_c_file(file, src, "mk_hud").functions.is_empty());
+        }
     }
 
     #[test]
