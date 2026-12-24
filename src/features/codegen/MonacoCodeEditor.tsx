@@ -12,6 +12,8 @@ export function MonacoCodeEditor({
   language = "c",
   readOnly = false,
   jumpLine,
+  jumpNonce,
+  wordWrap = "off",
   onChange,
   onSave,
   className = "h-full w-full",
@@ -20,12 +22,15 @@ export function MonacoCodeEditor({
   language?: "c" | "cpp" | "ini";
   readOnly?: boolean;
   jumpLine?: number | null;
+  jumpNonce?: number;
+  wordWrap?: "on" | "off";
   onChange?: (val: string) => void;
   onSave?: (val: string) => void;
   className?: string;
 }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const editorRef = useRef<MonacoNS.editor.IStandaloneCodeEditor | null>(null);
+  const modelValue = useRef(value);
   const onChangeRef = useRef(onChange);
   const onSaveRef = useRef(onSave);
   onChangeRef.current = onChange;
@@ -42,6 +47,7 @@ export function MonacoCodeEditor({
       language,
       theme: theme === "dark" ? "vs-dark" : "vs",
       readOnly,
+      wordWrap,
       automaticLayout: true,
       minimap: { enabled: false },
       fontSize: 12,
@@ -56,12 +62,14 @@ export function MonacoCodeEditor({
 
     editorRef.current = editor;
 
-    const sub = editor.onDidChangeModelContent(() => {
-      onChangeRef.current?.(editor.getValue());
+    const sub = editor.onDidChangeModelContent((event) => {
+      if (event.isFlush) return;
+      modelValue.current = editor.getValue();
+      onChangeRef.current?.(modelValue.current);
     });
 
     editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
-      onSaveRef.current?.(editor.getValue());
+      onSaveRef.current?.(modelValue.current);
     });
 
     return () => {
@@ -84,13 +92,14 @@ export function MonacoCodeEditor({
     if (model) {
       monaco.editor.setModelLanguage(model, language);
     }
-    editor.updateOptions({ readOnly });
-  }, [language, readOnly]);
+    editor.updateOptions({ readOnly, wordWrap });
+  }, [language, readOnly, wordWrap]);
 
   useEffect(() => {
     const editor = editorRef.current;
     if (!editor) return;
-    if (editor.getValue() !== value) {
+    if (modelValue.current !== value) {
+      modelValue.current = value;
       editor.setValue(value);
     }
   }, [value]);
@@ -100,7 +109,7 @@ export function MonacoCodeEditor({
     if (!editor || !jumpLine || jumpLine < 1) return;
     editor.revealLineInCenter(jumpLine);
     editor.setPosition({ lineNumber: jumpLine, column: 1 });
-  }, [jumpLine]);
+  }, [jumpLine, jumpNonce]);
 
   return <div ref={containerRef} className={className} />;
 }

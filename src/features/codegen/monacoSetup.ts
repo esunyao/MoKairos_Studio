@@ -1,102 +1,61 @@
 import * as monaco from "monaco-editor/editor/editor.api.js";
 import EditorWorker from "monaco-editor/editor/editor.worker.js?worker";
+import "monaco-editor/editor/contrib/find/browser/findController.js";
+import "monaco-editor/editor/contrib/suggest/browser/suggestController.js";
+import "monaco-editor/editor/contrib/snippet/browser/snippetController2.js";
 import "monaco-editor/languages/definitions/cpp/register.js";
 import "monaco-editor/languages/definitions/ini/register.js";
-
-/**
- * 本地离线 Monaco Editor 初始化与 MoKairos 符号/API 补全注册（零外部 CDN）
- */
+import type { ParsedCodeFile } from "@/domain/codegen/types";
 
 let initialized = false;
-let completionDisposable: monaco.IDisposable | null = null;
-
-export interface CompletionContextData {
-  prefix: string;
-  symbolIds: string[];
-  functionNames: string[];
-  graphicEnums: string[];
-  frameEnums: string[];
-}
-
-let currentCompletionData: CompletionContextData = {
-  prefix: "mk_hud",
-  symbolIds: [],
-  functionNames: [],
-  graphicEnums: [],
-  frameEnums: [],
-};
+let completions: Omit<monaco.languages.CompletionItem, "range">[] = [];
 
 export function ensureMonacoSetup(): typeof monaco {
-  if (!initialized) {
-    (self as unknown as { MonacoEnvironment?: monaco.Environment }).MonacoEnvironment = {
-      getWorker() {
-        return new EditorWorker();
-      },
-    };
-    initialized = true;
-  }
-
-  if (!completionDisposable) {
-    completionDisposable = monaco.languages.registerCompletionItemProvider("c", {
-      provideCompletionItems(model, position) {
-        const word = model.getWordUntilPosition(position);
-        const range: monaco.IRange = {
-          startLineNumber: position.lineNumber,
-          endLineNumber: position.lineNumber,
-          startColumn: word.startColumn,
-          endColumn: word.endColumn,
-        };
-        const p = currentCompletionData.prefix;
-        const P = p.toUpperCase();
-        const items: monaco.languages.CompletionItem[] = [
-          ...[`${P}_COLOR_TEAM`, `${P}_COLOR_YELLOW`, `${P}_COLOR_GREEN`, `${P}_COLOR_ORANGE`, `${P}_COLOR_PURPLE`, `${P}_COLOR_PINK`, `${P}_COLOR_CYAN`, `${P}_COLOR_BLACK`, `${P}_COLOR_WHITE`].map(
-            (c) => ({
-              label: c,
-              kind: monaco.languages.CompletionItemKind.EnumMember,
-              insertText: c,
-              detail: "MoKairos 协议颜色枚举",
-              range,
-            }),
-          ),
-          ...currentCompletionData.frameEnums.map((f) => ({
-            label: f,
-            kind: monaco.languages.CompletionItemKind.EnumMember,
-            insertText: f,
-            detail: "UI 画面枚举",
-            range,
-          })),
-          ...currentCompletionData.graphicEnums.map((g) => ({
-            label: g,
-            kind: monaco.languages.CompletionItemKind.EnumMember,
-            insertText: g,
-            detail: "UI 图元枚举",
-            range,
-          })),
-          ...[`${p}_is_ready()`, `${p}_robot_id()`, `${p}_select_frame()`, `${p}_set_visible()`].map(
-            (fn) => ({
-              label: fn,
-              kind: monaco.languages.CompletionItemKind.Function,
-              insertText: fn,
-              detail: "MoKairos 运行时 API",
-              range,
-            }),
-          ),
-          ...currentCompletionData.functionNames.map((fn) => ({
-            label: fn,
-            kind: monaco.languages.CompletionItemKind.Function,
-            insertText: `${fn}()`,
-            detail: "代码节点函数",
-            range,
-          })),
-        ];
-        return { suggestions: items };
-      },
-    });
-  }
-
+  if (initialized) return monaco;
+  const environment: monaco.Environment = { getWorker: () => new EditorWorker() };
+  Object.assign(self, { MonacoEnvironment: environment });
+  monaco.languages.registerCompletionItemProvider(["c", "cpp"], {
+    provideCompletionItems(model, position) {
+      const word = model.getWordUntilPosition(position);
+      const range = new monaco.Range(position.lineNumber, word.startColumn, position.lineNumber, word.endColumn);
+      return { suggestions: completions.map((item) => ({ ...item, range })) };
+    },
+  });
+  initialized = true;
   return monaco;
 }
 
-export function updateMonacoCompletionContext(data: CompletionContextData): void {
-  currentCompletionData = data;
+function functionItem(name: string, params: string[], detail: string) {
+  const args = params.map((param, i) => `\${${i + 1}:${param}}`).join(", ");
+  return {
+    label: name,
+    kind: monaco.languages.CompletionItemKind.Function,
+    insertText: `${name}(${args})`,
+    insertTextRules: monaco.languages.CompletionItemInsertTextRule.InsertAsSnippet,
+    detail,
+  };
+}
+
+export function updateMonacoCompletionContext(
+  prefix: string,
+  publicHeader: string,
+  parsedFiles: Record<string, ParsedCodeFile>,
+): void {
+  completions = [];
+  // 只采纳公开头中的最终枚举名和声明，保留生成器分配的去重后缀。
+  for (const [, name] of publicHeader.matchAll(/^\s*([A-Z_][A-Z0-9_]*)\s*=/gm)) {
+    if (!name.startsWith(`${prefix.toUpperCase()}_`)) continue;
+    completions.push({ label: name, kind: monaco.languages.CompletionItemKind.EnumMember, insertText: name, detail: `${prefix}.h` });
+  }
+  for (const [signature, name, params] of publicHeader.matchAll(/^\s*\w+\s+(\w+)\s*\(([^()]*)\)\s*;/gm)) {
+    if (!name.startsWith(`${prefix}_`)) continue;
+    const names = !params.trim() || params.trim() === "void" ? [] : params.split(",").map((p) => /\w+$/.exec(p.trim())?.[0] ?? "");
+    completions.push(functionItem(name, names, signature.trim().replace(/\s+/g, " ")));
+  }
+  for (const file of Object.values(parsedFiles)) {
+    for (const fn of file.functions) {
+      const signature = `${fn.returnType} ${fn.name}(${fn.params.map((p) => `${p.cType} ${p.name}`).join(", ")})`;
+      completions.push(functionItem(fn.name, fn.params.map((p) => p.name), `${signature} · ${file.path}`));
+    }
+  }
 }
