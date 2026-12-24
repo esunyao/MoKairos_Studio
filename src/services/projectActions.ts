@@ -66,7 +66,7 @@ export async function openProjectWithDialog(): Promise<void> {
       useCanvasStore.getState().clearSelection();
       useVersionStore.getState().setVersionHistory(opened.history);
       useSimulatorStore.getState().resetOverrides();
-      await useCodegenStore.getState().loadFromArchive(opened.codegen);
+      await useCodegenStore.getState().loadFromArchive(opened.codegen, opened.document);
       await useProjectStore.getState().markOpened({
         filePath: opened.filePath,
         doc: opened.document,
@@ -99,7 +99,7 @@ export async function openProjectByPath(filePath: string): Promise<void> {
       useCanvasStore.getState().clearSelection();
       useVersionStore.getState().setVersionHistory(opened.history);
       useSimulatorStore.getState().resetOverrides();
-      await useCodegenStore.getState().loadFromArchive(opened.codegen);
+      await useCodegenStore.getState().loadFromArchive(opened.codegen, opened.document);
       await useProjectStore.getState().markOpened({
         filePath: opened.filePath,
         doc: opened.document,
@@ -147,7 +147,7 @@ export async function saveCurrentProject(saveAs = false): Promise<boolean> {
       return false;
     }
 
-    useCodegenStore.getState().markSaved();
+    useCodegenStore.getState().markSaved(codegenBundle);
     await project.markSaved({
       filePath: receipt.filePath,
       doc,
