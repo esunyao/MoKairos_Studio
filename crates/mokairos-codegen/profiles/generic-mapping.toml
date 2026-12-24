@@ -1,0 +1,18 @@
+schema = 2
+preset = "generic-mapping"
+base = "official"
+mode = "mapping"
+prefix = "mk_hud"
+cpp_wrapper = false
+text_encoding = "utf8"
+frames = []
+libraries = []
+custom_hooks = false
+
+[transport]
+kind = "payload"
+max_frame = 128
+
+[runtime]
+min_interval_ms = 34
+clear_layers_on_start = false

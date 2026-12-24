@@ -1,4 +1,4 @@
-//! 内置官方“轮椅”预设清单
+//! 内置接入方式
 
 use serde::{Deserialize, Serialize};
 
@@ -17,8 +17,7 @@ pub struct CodegenPresetInfo {
 }
 
 const GENERIC_C_TOML: &str = include_str!("../../profiles/generic-c.toml");
-const UICRM_NEW_TOML: &str = include_str!("../../profiles/uicrm-new.toml");
-const UICRM_LEGACY_TOML: &str = include_str!("../../profiles/uicrm-legacy.toml");
+const GENERIC_MAPPING_TOML: &str = include_str!("../../profiles/generic-mapping.toml");
 
 fn parse_preset(id: &str, name: &str, description: &str, raw: &str) -> CodegenPresetInfo {
     let profile: CodegenProfile =
@@ -39,21 +38,15 @@ pub fn builtin_presets() -> Vec<CodegenPresetInfo> {
     vec![
         parse_preset(
             "generic-c",
-            "通用纯 C（API 模式）",
-            "零外部符号依赖，生成 port_t 回调表与自定义公开接口，适合任何 C/C++ 固件接入。",
+            "公开 API",
+            "业务把数据传给 UI，使用 port_t 回调表接入已有实例。",
             GENERIC_C_TOML,
         ),
         parse_preset(
-            "uicrm-new",
-            "UICRM 新裁判栈（Payload 直通）",
-            "Mapping 模式直接调用 ::referee::Referee::Transmit(0x0301, data, len)，不抢占外层帧与 seq。",
-            UICRM_NEW_TOML,
-        ),
-        parse_preset(
-            "uicrm-legacy",
-            "UICRM 旧栈 / 自写串口（Frame 自封）",
-            "Mapping 模式自行拼装 0xA5 帧，复用队伍已有 UART::Write 与 append_crc8/16_check_sum。",
-            UICRM_LEGACY_TOML,
+            "generic-mapping",
+            "映射已有库",
+            "UI 按节拍读取已有对象，请指定发送方式与机器人 ID 来源。",
+            GENERIC_MAPPING_TOML,
         ),
     ]
 }

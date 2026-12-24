@@ -1,4 +1,4 @@
-schema = 1
+schema = 2
 preset = "generic-c"
 base = "official"
 mode = "api"
@@ -6,6 +6,7 @@ prefix = "mk_hud"
 cpp_wrapper = false
 text_encoding = "utf8"
 frames = []
+libraries = []
 custom_hooks = false
 
 [transport]
