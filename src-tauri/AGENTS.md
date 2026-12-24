@@ -8,5 +8,5 @@
 | :--- | :--- | :--- |
 | 修改 `.mkui` ZIP/MessagePack 打包、安全校验或快照版本控制 | [归档与版本内核说明](doc/archive.md) | [snapshot.rs](src/versioning/snapshot.rs)、[mokairos-codegen/archive](../crates/mokairos-codegen/src/archive/) |
 | 修改 Tauri IPC 命令、代码生成后端桥接或窗口权限 | [命令契约与权限说明](doc/commands.md) | [lib.rs](src/lib.rs)、[codegen_cmd.rs](src/commands/codegen_cmd.rs)、[default.json](capabilities/default.json) |
-| 修改代码生成引擎、预设与 CMake 导出逻辑 | [代码生成引擎导航](../crates/mokairos-codegen/AGENTS.md) | [crates/mokairos-codegen/src/](../crates/mokairos-codegen/src/) |
+| 修改配置迁移、预览、源码直出与 CMake 依赖 | [代码生成引擎导航](../crates/mokairos-codegen/AGENTS.md)、[接入详解](../doc/integration.md) | [codegen_cmd.rs](src/commands/codegen_cmd.rs)、[共享生成核](../crates/mokairos-codegen/src/) |
 | 对接前端消费或数据类型定义 | [前端模块导航](../src/AGENTS.md) | [crates/mokairos-codegen/src/model/](../crates/mokairos-codegen/src/model/) |
