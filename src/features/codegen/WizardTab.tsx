@@ -1,775 +1,406 @@
-import { useEffect, useState } from "react";
-import { Check, ChevronDown, Cpu, Plus, Sparkles, Trash2 } from "lucide-react";
+import { useState } from "react";
+import { Check, Plus, X } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { SimpleSelect, Switch } from "@/components/ui/Controls";
+import { Dialog, DialogContent } from "@/components/ui/Dialog";
 import { Badge, Input } from "@/components/ui/Primitives";
 import { cn } from "@/components/ui/cn";
 import { toast } from "@/components/ui/toast";
-import type {
-  CodegenProfile,
-  FlowValueType,
-  ModeOrRef,
-  ProfileTextEncoding,
-  SymbolDecl,
-  SymbolLang,
-  SymbolRef,
+import { BUILTIN_PRESETS_FALLBACK, isValidPrefix } from "@/domain/codegen/profileSerializer";
+import {
+  collectGraphicTargetOptions,
+  type CodegenMode,
+  type CodegenPresetInfo,
+  type CodegenProfile,
+  type TransportKind,
 } from "@/domain/codegen/types";
 import { useCodegenStore } from "@/stores/useCodegenStore";
 import { useDocumentStore } from "@/stores/useDocumentStore";
+import { BindingRows } from "./BindingRows";
+import { HostBindings, hostInvocation, hostRef } from "./HostBindings";
+import { cType, entryArgs, symbolText, type OpenCodeFile } from "./useBusinessGraph";
 
-/**
- * 配置向导子页：官方预设（轮椅）、模式/通道配置、用户符号目录与 Runtime/Transport SymbolRef 映射
- */
+const architectures = {
+  api: ["公开 API", "业务把数据传给 UI"],
+  mapping: ["映射已有库", "UI 按节拍读取已有对象"],
+} as const;
+const channels = {
+  payload: ["已有协议库接收载荷", "协议库封帧"],
+  frame: ["已有串口接收整帧", "UI 封帧"],
+} as const;
 
-function SymbolRefEditor({
-  title,
-  hint,
-  value,
-  placeholderExpr,
-  allowOptional,
-  onChange,
-}: {
-  title: string;
-  hint?: string;
-  value?: SymbolRef;
-  placeholderExpr: string;
-  allowOptional?: boolean;
-  onChange: (next: SymbolRef | undefined) => void;
+function Choice<T extends string>({ value, options, onChange }: {
+  value: T;
+  options: Record<T, readonly [string, string]>;
+  onChange: (choice: T) => void;
 }) {
-  const [modeState, setModeState] = useState<"expr" | "symbol">(() =>
-    value?.symbol && !value?.expr ? "symbol" : "expr",
-  );
-  const [langState, setLangState] = useState<SymbolLang>(() => value?.lang ?? "cpp");
-
-  useEffect(() => {
-    if (value?.symbol && !value.expr) {
-      setModeState("symbol");
-    } else if (value?.expr) {
-      setModeState("expr");
-    }
-    if (value?.lang) {
-      setLangState(value.lang);
-    }
-  }, [value?.symbol, value?.expr, value?.lang]);
-
-  const cur: SymbolRef = value ?? {
-    expr: modeState === "expr" ? "" : undefined,
-    symbol: modeState === "symbol" ? "" : undefined,
-    lang: langState,
-    optional: allowOptional,
-  };
-  const useSymbolMode = modeState === "symbol";
-
-  const update = (patch: Partial<SymbolRef>) => {
-    const merged: SymbolRef = { ...cur, ...patch };
-    if (
-      allowOptional &&
-      !merged.symbol?.trim() &&
-      !merged.expr?.trim() &&
-      !merged.include?.trim() &&
-      !merged.decl?.trim()
-    ) {
-      onChange(undefined);
-      return;
-    }
-    onChange(merged);
-  };
-
   return (
-    <div className="rounded-[var(--mk-radius-md)] border border-[var(--mk-border-subtle)] bg-[var(--mk-bg-surface)]/70 p-3 space-y-2">
-      <div className="flex items-center justify-between gap-2">
-        <div>
-          <div className="text-xs font-medium text-[var(--mk-text-primary)]">{title}</div>
-          {hint && <div className="text-[11px] text-[var(--mk-text-muted)]">{hint}</div>}
-        </div>
-        <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => {
-              const nextLang: SymbolLang = langState === "cpp" ? "c" : "cpp";
-              setLangState(nextLang);
-              if (value || !allowOptional) {
-                update({ lang: nextLang });
-              }
-            }}
-            className="rounded px-2 py-0.5 text-[11px] font-mono border border-[var(--mk-border-strong)] bg-[var(--mk-bg-panel)] text-[var(--mk-text-secondary)] hover:text-[var(--mk-text-primary)] cursor-pointer"
-          >
-            {langState === "cpp" ? "C++" : "C"}
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              const nextMode = useSymbolMode ? "expr" : "symbol";
-              setModeState(nextMode);
-              if (value || !allowOptional) {
-                update(
-                  nextMode === "expr"
-                    ? { expr: cur.symbol ?? cur.expr ?? "", symbol: undefined }
-                    : { symbol: cur.expr ?? cur.symbol ?? "", expr: undefined },
-                );
-              }
-            }}
-            className="rounded px-2 py-0.5 text-[11px] border border-[var(--mk-border-subtle)] text-[var(--mk-text-secondary)] hover:text-[var(--mk-text-primary)] cursor-pointer"
-          >
-            {useSymbolMode ? "切换为 expr" : "切换为 symbol"}
-          </button>
-        </div>
+    <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,240px),1fr))] gap-2">
+      {(Object.keys(options) as T[]).map((key) => (
+        <button
+          key={key}
+          type="button"
+          aria-pressed={value === key}
+          onClick={() => onChange(key)}
+          className={cn(
+            "flex items-center justify-between gap-2 rounded-[var(--mk-radius-md)] border px-3 py-2.5 text-left cursor-pointer",
+            value === key
+              ? "border-[var(--mk-accent-primary)] bg-[var(--mk-accent-primary-tint)]"
+              : "border-[var(--mk-border-subtle)] bg-[var(--mk-bg-surface)] hover:border-[var(--mk-border-strong)]",
+          )}
+        >
+          <span className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+            <strong className="font-semibold text-[var(--mk-text-primary)]">{options[key][0]}</strong>
+            <span className="text-[var(--mk-text-secondary)]">{options[key][1]}</span>
+          </span>
+          {value === key && <Check className="size-4 shrink-0 text-[var(--mk-accent-primary)]" />}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function transportRemovals({ transport }: CodegenProfile) {
+  const items: string[] = [];
+  for (const key of ["send", "write", "crc8", "crc16", "seq"] as const) {
+    const ref = transport[key];
+    if (ref && typeof ref !== "string") {
+      items.push(`transport.${key} · ${symbolText(ref) || "未完成"}`);
+    }
+  }
+  if (transport.send_ok) items.push(`transport.send_ok · ${transport.send_ok}`);
+  return items;
+}
+
+function architectureRemovals(profile: CodegenProfile) {
+  const items = [
+    ...Object.entries(profile.flows)
+      .filter(([id, graph]) => id !== "main" || graph.nodes.length || graph.edges.length || graph.layout)
+      .map(([id, graph]) => {
+        const names = graph.nodes.filter((n) => n.kind === "api_entry" && n.params.name).map((n) => n.params.name);
+        return `业务图 · ${id}${names.length ? `（${names.join("、")}）` : ""}`;
+      }),
+    ...profile.api.map((ep) => `接口 · ${ep.name} → ${ep.target}`),
+    ...profile.bind.map((b) => `直接绑定 · ${b.target}`),
+    ...profile.symbols.map((s) => `符号 · ${s.id}`),
+    ...profile.libraries.map((name) => `库 · ${name}`),
+    ...transportRemovals(profile),
+  ];
+  for (const key of ["robot_id", "online", "port_ready", "now_ms", "lock", "unlock"] as const) {
+    const ref = profile.runtime[key];
+    if (ref) items.push(`runtime.${key} · ${symbolText(ref) || "未完成"}`);
+  }
+  return items;
+}
+
+type Change = { preset: CodegenPresetInfo } | { kind: TransportKind };
+
+function CallSummary({ profile }: { profile: CodegenProfile }) {
+  const { prefix, mode } = profile;
+  const signatures: string[] = [];
+  if (mode === "api") {
+    for (const entry of profile.api) {
+      const args = entry.type === "text" ? "const char* utf8, size_t len" : `${cType(prefix, entry.type)} value`;
+      signatures.push(`int ${prefix}_${entry.name}(${args});`);
+    }
+    for (const flow of Object.values(profile.flows)) {
+      for (const node of flow.nodes) {
+        if (node.kind !== "api_entry" || !node.params.name) continue;
+        const signature = entryArgs(node).map((a) => `${cType(prefix, a?.type) ?? "?"} ${a?.name || "?"}`).join(", ");
+        signatures.push(`int ${prefix}_${node.params.name}(${signature || "void"});`);
+      }
+    }
+  }
+  const slot = profile.transport.kind === "payload" ? "send" : "write";
+  return (
+    <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1 break-all text-[var(--mk-text-secondary)]">
+      <code>{prefix}_init({mode === "api" ? "&port" : ""})</code>
+      {mode === "api" && (signatures.length ? signatures.map((signature, i) => (
+        <code key={i}>{signature}</code>
+      )) : <span>入口示例：<code>{prefix}_update_battery(pct)</code></span>)}
+      <code>{prefix}_poll(now_ms)</code>
+      {mode === "mapping" && (
+        <span>发送调用：<code>{hostRef(profile, slot) ? hostInvocation(profile, slot) : "待配置"}</code></span>
+      )}
+    </div>
+  );
+}
+
+function EnumNames() {
+  const doc = useDocumentStore((s) => s.doc);
+  const { prefix, frames } = useCodegenStore((s) => s.profile);
+  const header = useCodegenStore((s) => s.previewStatus === "ready" ? s.previewFiles[`include/${prefix}.h`] : undefined);
+  if (!header || !isValidPrefix(prefix)) return <p>桌面版生成预览后，在此查看实际枚举名及其来源。</p>;
+
+  // Use the assigned numeric IDs and source comments from the actual header, never re-create suffixes.
+  const fields = new Map<string, string[]>();
+  for (const item of collectGraphicTargetOptions(doc, frames)) {
+    const id = JSON.stringify([item.frameId, item.graphicId]);
+    const list = fields.get(id);
+    if (list) list.push(item.field);
+    else fields.set(id, [item.field]);
+  }
+  const graphics = doc.frames
+    .filter((f) => !frames.length || frames.includes(f.id) || frames.includes(f.name))
+    .flatMap((f) => f.graphics.map((g) => fields.get(JSON.stringify([f.id, g.id]))));
+  const rows = [];
+  const pattern = new RegExp(String.raw`^\s*(${prefix.toUpperCase()}_(FRAME|G)_\w+)\s*=\s*(\d+)\s*,\s*\/\*(.*?)\*\/`, "gm");
+  for (const [, name, type, index, label] of header.matchAll(pattern)) {
+    rows.push(
+      <div key={name} className="flex flex-wrap justify-between gap-x-4 gap-y-1 border-t border-[var(--mk-border-subtle)] py-1.5">
+        <span>{label.trim()}{type === "G" && <span className="ml-2 text-[var(--mk-text-muted)]">{graphics[Number(index)]?.join(", ")}</span>}</span>
+        <code className="text-[var(--mk-text-primary)]">{name}</code>
+      </div>,
+    );
+  }
+  return rows.length ? <div className="max-h-64 overflow-auto break-all">{rows}</div> : <p>公开头中没有标注来源的枚举。</p>;
+}
+
+function Naming() {
+  const { prefix, cpp_wrapper } = useCodegenStore((s) => s.profile);
+  const updateProfile = useCodegenStore((s) => s.updateProfile);
+  const [showNames, setShowNames] = useState(false);
+  const valid = isValidPrefix(prefix);
+  return (
+    <div className="space-y-2 border-t border-[var(--mk-border-subtle)] pt-3 text-[var(--mk-text-secondary)]">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+        <label className="flex items-center gap-2">
+          生成符号前缀
+          <Input
+            className="w-40 font-mono"
+            value={prefix}
+            aria-invalid={!valid}
+            onChange={(e) => updateProfile((p) => ({ ...p, prefix: e.target.value }))}
+          />
+        </label>
+        <label className="flex items-center gap-2">
+          <Switch checked={cpp_wrapper} onCheckedChange={(checked) => updateProfile((p) => ({ ...p, cpp_wrapper: checked }))} />
+          C++20 封装
+        </label>
+        {valid && (
+          <div className="flex flex-wrap gap-x-3 gap-y-1 break-all text-[var(--mk-text-primary)]">
+            <code>include/{prefix}.h</code><code>{prefix}_init</code><code>{prefix.toUpperCase()}_H</code>
+            {cpp_wrapper && <code>mokairos::{prefix}::Init</code>}
+          </div>
+        )}
       </div>
+      {!valid && <p role="alert" className="text-[var(--mk-status-error)]">以小写字母开头，仅含小写字母、数字和下划线，最长 24 字符。不能以 ui_ 开头，不能为 ui、crc、protocol、frame 或 referee。</p>}
+      <details onToggle={(e) => setShowNames(e.currentTarget.open)} className="space-y-1.5 text-[11px]">
+        <summary className="cursor-pointer">画面、图元与字段对应的枚举（不改动外部对象名）</summary>
+        {showNames && <EnumNames />}
+      </details>
+    </div>
+  );
+}
 
-      <Input
-        value={useSymbolMode ? (cur.symbol ?? "") : (cur.expr ?? "")}
-        placeholder={useSymbolMode ? "填写已有函数或变量名（如 ::g_var）" : placeholderExpr}
-        onChange={(e) =>
-          useSymbolMode
-            ? update({ symbol: e.target.value, expr: undefined, lang: langState })
-            : update({ expr: e.target.value, symbol: undefined, lang: langState })
-        }
-        className="font-mono text-[11px]"
-      />
-
-      <div className="grid grid-cols-2 gap-2">
-        <Input
-          value={cur.include ?? ""}
-          placeholder="include 路径，如 seasons/2027/protocol.h"
-          onChange={(e) => update({ include: e.target.value || undefined })}
-          className="font-mono text-[11px]"
-        />
-        <Input
-          value={cur.decl ?? ""}
-          placeholder="可选前向声明 decl（免 include 时填写）"
-          onChange={(e) => update({ decl: e.target.value || undefined })}
-          className="font-mono text-[11px]"
-        />
+function Libraries() {
+  const libraries = useCodegenStore((s) => s.profile.libraries);
+  const updateProfile = useCodegenStore((s) => s.updateProfile);
+  const [target, setTarget] = useState("");
+  const name = target.trim();
+  const valid = /^[A-Za-z0-9_.+-]+(?:::[A-Za-z0-9_.+-]+)*$/.test(name);
+  const add = () => {
+    if (!valid) return;
+    if (libraries.includes(name)) toast.warn(`已关联 ${name}`);
+    else updateProfile((p) => ({ ...p, libraries: [...p.libraries, name] }));
+    setTarget("");
+  };
+  return (
+    <div className="space-y-2 border-t border-[var(--mk-border-subtle)] pt-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <label className="flex flex-wrap items-center gap-2 font-medium">
+          还需要链接的 CMake 目标
+          <Input
+            className="w-52 font-mono" value={target} placeholder="Board::Telemetry"
+            onChange={(e) => setTarget(e.target.value)}
+            onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing) add(); }}
+          />
+        </label>
+        <Button size="sm" onClick={add} disabled={!valid}><Plus className="size-3.5" />添加</Button>
+      </div>
+      {name && !valid && <p role="alert" className="text-[var(--mk-status-error)]">每段仅含字母、数字、_ . + -，命名空间用 :: 分隔且不能为空。</p>}
+      <p className="text-[var(--mk-text-secondary)]">固件已链接的库留空。这里只引用已有目标，不查找或复制库；声明头文件在各调用处填写。</p>
+      <div className="flex flex-wrap gap-1.5">
+        {libraries.map((library, i) => (
+          <Button
+            key={i} size="xs" aria-label={`移除 ${library}`}
+            onClick={() => updateProfile((p) => ({ ...p, libraries: p.libraries.filter((_, n) => n !== i) }))}
+          >
+            <code>{library}</code><X className="size-3" />
+          </Button>
+        ))}
       </div>
     </div>
   );
 }
 
-export function WizardTab() {
+function RuntimeOptions() {
   const doc = useDocumentStore((s) => s.doc);
+  const { frames, start_frame, text_encoding, runtime, transport, custom_hooks } = useCodegenStore((s) => s.profile);
+  const updateProfile = useCodegenStore((s) => s.updateProfile);
+  const selected = doc.frames.filter((f) => !frames.length || frames.includes(f.id) || frames.includes(f.name));
+  const start = selected.find((f) => f.id === start_frame || f.name === start_frame);
+  const automatic = selected.find((f) => f.id === doc.activeFrameId) ?? selected[0];
+  const capacity = transport.max_frame ?? 128;
+  const interval = runtime.min_interval_ms ?? 34;
+  const changeNumber = (key: "max_frame" | "min_interval_ms", value: number) => {
+    if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) return;
+    updateProfile((p) => key === "max_frame"
+      ? { ...p, transport: { ...p.transport, max_frame: value } }
+      : { ...p, runtime: { ...p.runtime, min_interval_ms: value } });
+  };
+  return (
+    <div className="space-y-4 pt-4 text-[var(--mk-text-secondary)]">
+      <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,180px),1fr))] gap-3">
+        <label className="space-y-1">
+          <span>最小发包间隔（ms）</span>
+          <Input type="number" min={1} value={interval || ""} onChange={(e) => changeNumber("min_interval_ms", Number(e.target.value))} />
+          {!interval && <span className="text-[var(--mk-status-error)]">至少 1 ms</span>}
+        </label>
+        {transport.kind === "frame" && (
+          <label className="space-y-1">
+            <span>整帧容量（字节，至少 120）</span>
+            <Input type="number" min={120} value={capacity || ""} onChange={(e) => changeNumber("max_frame", Number(e.target.value))} />
+            {capacity < 120 && <span className="text-[var(--mk-status-error)]">容量不足，无法容纳最大绘图帧</span>}
+          </label>
+        )}
+        <label className="min-w-0 space-y-1">
+          <span>文字编码</span>
+          <SimpleSelect
+            value={text_encoding}
+            onValueChange={(v) => updateProfile((p) => ({ ...p, text_encoding: v === "utf16le" ? "utf16le" : "utf8" }))}
+            options={[{ value: "utf8", label: "UTF-8" }, { value: "utf16le", label: "UTF-16LE" }]}
+          />
+        </label>
+        <label className="min-w-0 space-y-1">
+          <span>起始画面</span>
+          <SimpleSelect
+            value={start ? `id:${start.id}` : start_frame ? "" : "auto"}
+            placeholder={`不在范围内 · ${start_frame}`}
+            onValueChange={(v) => updateProfile((p) => ({ ...p, start_frame: v === "auto" ? undefined : v.slice(3) }))}
+            options={[
+              { value: "auto", label: automatic ? `自动 · ${automatic.name}` : "自动" },
+              ...selected.map((f) => ({ value: `id:${f.id}`, label: f.name })),
+            ]}
+          />
+        </label>
+      </div>
+      <div className="flex flex-wrap gap-x-6 gap-y-2">
+        <label className="flex items-center gap-2">
+          <Switch
+            checked={Boolean(runtime.clear_layers_on_start)}
+            onCheckedChange={(checked) => updateProfile((p) => ({ ...p, runtime: { ...p.runtime, clear_layers_on_start: checked } }))}
+          />
+          上线时先发 0x0100 清图层
+        </label>
+        <label className="flex items-center gap-2">
+          <Switch checked={custom_hooks} onCheckedChange={(checked) => updateProfile((p) => ({ ...p, custom_hooks: checked }))} />
+          启用 custom/ 业务钩子
+        </label>
+      </div>
+      <div className="space-y-2">
+        <p>导出画面：不勾选表示全部。自动从范围内的活动画面开始，否则用首个画面。</p>
+        <div className="flex flex-wrap gap-2">
+          {doc.frames.map((f) => {
+            const active = frames.includes(f.id) || frames.includes(f.name);
+            return (
+              <Button
+                key={f.id} size="sm" aria-pressed={active} variant={active ? "primary" : "secondary"}
+                onClick={() => updateProfile((p) => ({
+                  ...p,
+                  frames: active ? p.frames.filter((key) => key !== f.name && key !== f.id) : [...p.frames, f.id],
+                }))}
+              >
+                {active && <Check className="size-3" />}{f.name}
+              </Button>
+            );
+          })}
+          {frames.filter((key) => !doc.frames.some((f) => key === f.id || key === f.name)).map((key) => (
+            <Button key={key} size="sm" variant="danger" onClick={() => updateProfile((p) => ({ ...p, frames: p.frames.filter((name) => name !== key) }))}>
+              移除失效画面 {key}<X className="size-3" />
+            </Button>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function WizardTab({ onOpenCodeFile }: { onOpenCodeFile: OpenCodeFile }) {
   const profile = useCodegenStore((s) => s.profile);
   const builtinPresets = useCodegenStore((s) => s.builtinPresets);
   const applyPreset = useCodegenStore((s) => s.applyPreset);
   const updateProfile = useCodegenStore((s) => s.updateProfile);
+  const [pending, setPending] = useState<{ change: Change; items: string[] } | null>(null);
+  const { mode, transport } = profile;
 
-  const [newSymId, setNewSymId] = useState("");
-  const [newSymLabel, setNewSymLabel] = useState("");
-  const [newSymType, setNewSymType] = useState<FlowValueType>("float");
-  const [newSymExpr, setNewSymExpr] = useState("");
-  const [newSymInc, setNewSymInc] = useState("");
-  const [newSymLang, setNewSymLang] = useState<SymbolLang>("cpp");
-  const [advancedOpen, setAdvancedOpen] = useState(false);
-
-  const handleAddSymbol = () => {
-    const id = newSymId.trim();
-    if (!id || !newSymExpr.trim()) {
-      toast.warn("请填写符号 ID 与 C/C++ 访问表达式");
-      return;
-    }
-    const decl: SymbolDecl = {
-      id,
-      label: newSymLabel.trim() || id,
-      type: newSymType,
-      ref: {
-        expr: newSymExpr.trim(),
-        lang: newSymLang,
-        include: newSymInc.trim() || undefined,
-      },
-    };
-    updateProfile((prev) => ({
-      ...prev,
-      symbols: [...prev.symbols.filter((s) => s.id !== id), decl],
-    }));
-    setNewSymId("");
-    setNewSymLabel("");
-    setNewSymExpr("");
-    setNewSymInc("");
-    toast.success(`已添加到组件符号目录：${id}`);
+  const apply = (change: Change) => {
+    if ("preset" in change) applyPreset(change.preset);
+    else updateProfile((p) => ({ ...p, transport: { kind: change.kind, max_frame: p.transport.max_frame } }));
+    setPending(null);
   };
-
-  const setTransportModeRef = (
-    field: "crc8" | "crc16" | "seq",
-    modeOrRef: ModeOrRef,
-  ) => {
-    updateProfile((prev) => ({
-      ...prev,
-      transport: {
-        ...prev.transport,
-        [field]: modeOrRef,
-      },
-    }));
+  const request = (change: Change) => {
+    const items = "preset" in change ? architectureRemovals(profile) : transportRemovals(profile);
+    if (items.length) setPending({ change, items });
+    else apply(change);
+  };
+  const chooseMode = (next: CodegenMode) => {
+    if (next === mode) return;
+    const preset = builtinPresets.find((p) => p.mode === next) ?? BUILTIN_PRESETS_FALLBACK.find((p) => p.mode === next);
+    if (preset) request({ preset });
+  };
+  const chooseChannel = (kind: TransportKind) => {
+    if (kind !== transport.kind) request({ kind });
   };
 
   return (
-    <div className="h-full w-full flex-1 overflow-y-auto p-5 pb-16 space-y-6">
-      {/* 第 1 步：官方轮椅预设 */}
-      <section className="space-y-3">
-        <div className="flex items-center justify-between">
-          <div>
-            <h3 className="text-sm font-semibold text-[var(--mk-text-primary)] flex items-center gap-2">
-              <Sparkles className="h-4 w-4 text-[var(--mk-accent-primary)]" />
-              1. 选择官方架构预设（快速起步）
-            </h3>
-            <p className="text-xs text-[var(--mk-text-secondary)]">
-              应用预设后可在此基础上替换为贵队已有的通信对象与变量，或前往「代码与基底」页自定义底层模板。
-            </p>
-          </div>
-          {profile.preset && <Badge tone="accent">当前预设: {profile.preset}</Badge>}
-        </div>
-
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-          {builtinPresets.map((preset) => {
-            const active = profile.preset === preset.id;
-            return (
-              <button
-                key={preset.id}
-                type="button"
-                onClick={() => {
-                  applyPreset(preset);
-                  toast.success(`已套用预设「${preset.name}」`);
-                }}
-                className={cn(
-                  "flex flex-col justify-between rounded-[var(--mk-radius-md)] border p-3.5 text-left transition-all cursor-pointer",
-                  active
-                    ? "border-[var(--mk-accent-primary)] bg-[var(--mk-accent-primary-tint)]"
-                    : "border-[var(--mk-border-subtle)] bg-[var(--mk-bg-panel)] hover:border-[var(--mk-border-strong)]",
-                )}
-              >
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-[var(--mk-text-primary)]">
-                      {preset.name}
-                    </span>
-                    {active && <Check className="h-4 w-4 text-[var(--mk-accent-primary)]" />}
-                  </div>
-                  <p className="text-[11px] leading-relaxed text-[var(--mk-text-secondary)]">
-                    {preset.description}
-                  </p>
-                </div>
-                <div className="mt-3 flex items-center gap-1.5">
-                  <Badge tone="neutral">{preset.mode}</Badge>
-                  <Badge tone="neutral">{preset.transportKind}</Badge>
-                </div>
-              </button>
-            );
-          })}
-        </div>
-      </section>
-
-      {/* 第 2 步：生成模式与全局开关 */}
-      <section className="rounded-[var(--mk-radius-md)] border border-[var(--mk-border-subtle)] bg-[var(--mk-bg-panel)] p-4 space-y-4">
-        <h3 className="text-sm font-semibold text-[var(--mk-text-primary)] flex items-center gap-2">
-          <Cpu className="h-4 w-4 text-[var(--mk-accent-primary)]" />
-          2. 架构模式、命名空间前缀与协议选项
-        </h3>
-
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-4">
-          <div className="space-y-1">
-            <label className="text-[11px] text-[var(--mk-text-secondary)]">接入模式 (mode)</label>
-            <SimpleSelect
-              value={profile.mode}
-              onValueChange={(val) =>
-                updateProfile((p) => ({ ...p, mode: val as CodegenProfile["mode"] }))
-              }
-              options={[
-                { value: "mapping", label: "mapping（硬编码复用现有模块）" },
-                { value: "api", label: "api（纯数据 + 回调接口）" },
-              ]}
-            />
-          </div>
-
-          <div className="space-y-1">
-            <label className="text-[11px] text-[var(--mk-text-secondary)]">封帧通道 (transport.kind)</label>
-            <SimpleSelect
-              value={profile.transport.kind}
-              onValueChange={(val) =>
-                updateProfile((p) => ({
-                  ...p,
-                  transport: { ...p.transport, kind: val as CodegenProfile["transport"]["kind"] },
-                }))
-              }
-              options={[
-                { value: "payload", label: "payload（调用用户 Transmit）" },
-                { value: "frame", label: "frame（自封 0xA5 帧调 Write）" },
-              ]}
-            />
-          </div>
-
-          <div className="space-y-1">
-            <label className="text-[11px] text-[var(--mk-text-secondary)]">全局符号前缀 (禁用 ui_)</label>
-            <Input
-              value={profile.prefix}
-              onChange={(e) =>
-                updateProfile((p) => ({ ...p, prefix: e.target.value.trim() }))
-              }
-              className="font-mono"
-            />
-          </div>
-
-          <div className="space-y-1">
-            <label className="text-[11px] text-[var(--mk-text-secondary)]">最小发包间隔 (ms)</label>
-            <Input
-              type="number"
-              min={1}
-              value={profile.runtime.min_interval_ms ?? 34}
-              onChange={(e) =>
-                updateProfile((p) => ({
-                  ...p,
-                  runtime: {
-                    ...p.runtime,
-                    min_interval_ms: Math.max(1, Number(e.target.value) || 34),
-                  },
-                }))
-              }
-            />
-          </div>
-        </div>
-
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-3 pt-1">
-          <label className="flex items-center justify-between rounded-[var(--mk-radius-sm)] border border-[var(--mk-border-subtle)] bg-[var(--mk-bg-surface)] px-3 py-2 text-xs">
-            <span className="text-[var(--mk-text-secondary)]">额外生成 C++20 薄封装 (.hpp)</span>
-            <Switch
-              checked={profile.cpp_wrapper}
-              onCheckedChange={(checked) =>
-                updateProfile((p) => ({ ...p, cpp_wrapper: checked }))
-              }
-            />
-          </label>
-          <label className="flex items-center justify-between rounded-[var(--mk-radius-sm)] border border-[var(--mk-border-subtle)] bg-[var(--mk-bg-surface)] px-3 py-2 text-xs">
-            <span className="text-[var(--mk-text-secondary)]">上线前先发 0x0100 清图层</span>
-            <Switch
-              checked={Boolean(profile.runtime.clear_layers_on_start)}
-              onCheckedChange={(checked) =>
-                updateProfile((p) => ({
-                  ...p,
-                  runtime: { ...p.runtime, clear_layers_on_start: checked },
-                }))
-              }
-            />
-          </label>
-          <label className="flex items-center justify-between rounded-[var(--mk-radius-sm)] border border-[var(--mk-border-subtle)] bg-[var(--mk-bg-surface)] px-3 py-2 text-xs">
-            <span className="text-[var(--mk-text-secondary)]">启用 custom/ 业务钩子回调</span>
-            <Switch
-              checked={profile.custom_hooks}
-              onCheckedChange={(checked) =>
-                updateProfile((p) => ({ ...p, custom_hooks: checked }))
-              }
-            />
-          </label>
-        </div>
-      </section>
-
-      {/* 第 3 步：上位机与运行时映射（Mapping 模式展示） */}
-      {profile.mode === "mapping" ? (
-        <section className="rounded-[var(--mk-radius-md)] border border-[var(--mk-border-subtle)] bg-[var(--mk-bg-panel)] p-4 space-y-3">
-          <h3 className="text-sm font-semibold text-[var(--mk-text-primary)]">
-            3. 复用已有上位机通信与运行时符号（Mapping 模式）
-          </h3>
-          <p className="text-xs text-[var(--mk-text-secondary)]">
-            填写工程中已存在的发送器、机器人 ID 与在线判定表达式；C++ 符号自动生成 extern "C" 垫片，不污染纯 C 核心文件。
-          </p>
-
-          <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
-            {profile.transport.kind === "payload" ? (
-              <div className="space-y-2">
-                <SymbolRefEditor
-                  title="transport.send（必填）"
-                  hint="可用占位符：{cmd_id}、{data}、{len}"
-                  value={profile.transport.send}
-                  placeholderExpr="::g_referee->Transmit({cmd_id}, {data}, {len})"
-                  onChange={(next) =>
-                    updateProfile((p) => ({
-                      ...p,
-                      transport: { ...p.transport, send: next },
-                    }))
-                  }
-                />
-                <div className="rounded-[var(--mk-radius-md)] border border-[var(--mk-border-subtle)] bg-[var(--mk-bg-surface)]/70 p-3 space-y-1.5">
-                  <div className="text-xs font-medium text-[var(--mk-text-primary)]">
-                    transport.send_ok 写完判定表达式
-                  </div>
-                  <Input
-                    value={profile.transport.send_ok ?? "{ret} == {len}"}
-                    onChange={(e) =>
-                      updateProfile((p) => ({
-                        ...p,
-                        transport: { ...p.transport, send_ok: e.target.value },
-                      }))
-                    }
-                    className="font-mono text-[11px]"
-                    placeholder="{ret} == ({len} + 9)"
-                  />
-                </div>
-              </div>
-            ) : (
-              <div className="space-y-2">
-                <SymbolRefEditor
-                  title="transport.write（必填）"
-                  hint="可用占位符：{buf}、{len}"
-                  value={profile.transport.write}
-                  placeholderExpr="::g_referee_uart->Write({buf}, {len})"
-                  onChange={(next) =>
-                    updateProfile((p) => ({
-                      ...p,
-                      transport: { ...p.transport, write: next },
-                    }))
-                  }
-                />
-                <div className="grid grid-cols-2 gap-2">
-                  <div className="rounded-[var(--mk-radius-sm)] border border-[var(--mk-border-subtle)] bg-[var(--mk-bg-surface)] p-2.5 space-y-1.5">
-                    <div className="flex items-center justify-between text-[11px]">
-                      <span>CRC8 模式</span>
-                      <button
-                        type="button"
-                        className="text-[var(--mk-accent-primary)] cursor-pointer"
-                        onClick={() =>
-                          setTransportModeRef(
-                            "crc8",
-                            typeof profile.transport.crc8 === "string"
-                              ? { expr: "append_crc8_check_sum({buf}, {len})", lang: "c", include: "crc_check.h" }
-                              : "builtin",
-                          )
-                        }
-                      >
-                        {typeof profile.transport.crc8 === "string" ? "切为外部符号" : "切为内置"}
-                      </button>
-                    </div>
-                    {typeof profile.transport.crc8 !== "string" && (
-                      <SymbolRefEditor
-                        title="外部 CRC8 实现"
-                        hint="可用占位符：{buf}、{len}"
-                        value={profile.transport.crc8}
-                        placeholderExpr="append_crc8_check_sum({buf}, {len})"
-                        onChange={(next) =>
-                          setTransportModeRef("crc8", next ?? "builtin")
-                        }
-                      />
-                    )}
-                  </div>
-                  <div className="rounded-[var(--mk-radius-sm)] border border-[var(--mk-border-subtle)] bg-[var(--mk-bg-surface)] p-2.5 space-y-1.5">
-                    <div className="flex items-center justify-between text-[11px]">
-                      <span>CRC16 模式</span>
-                      <button
-                        type="button"
-                        className="text-[var(--mk-accent-primary)] cursor-pointer"
-                        onClick={() =>
-                          setTransportModeRef(
-                            "crc16",
-                            typeof profile.transport.crc16 === "string"
-                              ? { expr: "append_crc16_check_sum({buf}, {len})", lang: "c", include: "crc_check.h" }
-                              : "builtin",
-                          )
-                        }
-                      >
-                        {typeof profile.transport.crc16 === "string" ? "切为外部符号" : "切为内置"}
-                      </button>
-                    </div>
-                    {typeof profile.transport.crc16 !== "string" && (
-                      <SymbolRefEditor
-                        title="外部 CRC16 实现"
-                        hint="可用占位符：{buf}、{len}"
-                        value={profile.transport.crc16}
-                        placeholderExpr="append_crc16_check_sum({buf}, {len})"
-                        onChange={(next) =>
-                          setTransportModeRef("crc16", next ?? "builtin")
-                        }
-                      />
-                    )}
-                  </div>
-                </div>
-              </div>
-            )}
-
-            <div className="space-y-2">
-              <SymbolRefEditor
-                title="runtime.robot_id（必填）"
-                hint="返回本机 robot_id (uint16_t)"
-                value={profile.runtime.robot_id}
-                placeholderExpr="::g_referee_protocol->robot_status.robot_id"
-                onChange={(next) =>
-                  updateProfile((p) => ({
-                    ...p,
-                    runtime: { ...p.runtime, robot_id: next },
-                  }))
-                }
-              />
-              <SymbolRefEditor
-                title="runtime.online（可选）"
-                hint="留空时默认 robot_id != 0 即在线"
-                value={profile.runtime.online}
-                placeholderExpr="::g_referee->IsOnline()"
-                allowOptional
-                onChange={(next) =>
-                  updateProfile((p) => ({
-                    ...p,
-                    runtime: { ...p.runtime, online: next },
-                  }))
-                }
-              />
-              <SymbolRefEditor
-                title="runtime.now_ms（可选）"
-                hint="映射后额外生成无参 poll_auto()"
-                value={profile.runtime.now_ms}
-                placeholderExpr="::bsp::GetHighresTickMilliSec()"
-                allowOptional
-                onChange={(next) =>
-                  updateProfile((p) => ({
-                    ...p,
-                    runtime: { ...p.runtime, now_ms: next },
-                  }))
-                }
-              />
-            </div>
-          </div>
-
-          {/* 已有业务组件符号目录 */}
-          <div className="pt-3 border-t border-[var(--mk-border-subtle)] space-y-2.5">
-            <div className="flex items-center justify-between">
-              <div className="text-xs font-semibold text-[var(--mk-text-primary)]">
-                已有业务组件符号目录（供「节点编排」作为数据源使用）
-              </div>
-              <Badge tone="neutral">{profile.symbols.length} 个已声明</Badge>
-            </div>
-
-            {profile.symbols.length > 0 && (
-              <div className="space-y-1.5">
-                {profile.symbols.map((sym) => (
-                  <div
-                    key={sym.id}
-                    className="flex items-center justify-between gap-2 rounded-[var(--mk-radius-sm)] border border-[var(--mk-border-subtle)] bg-[var(--mk-bg-surface)] px-3 py-1.5 text-xs"
-                  >
-                    <div className="min-w-0 flex items-center gap-2">
-                      <Badge tone="accent">{sym.type}</Badge>
-                      <span className="font-mono font-semibold text-[var(--mk-text-primary)]">
-                        {sym.id}
-                      </span>
-                      <span className="truncate font-mono text-[11px] text-[var(--mk-text-secondary)]">
-                        {sym.ref.expr || sym.ref.symbol}
-                      </span>
-                      {sym.ref.include && (
-                        <span className="text-[10px] text-[var(--mk-text-muted)]">
-                          #{sym.ref.include}
-                        </span>
-                      )}
-                    </div>
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      onClick={() =>
-                        updateProfile((p) => ({
-                          ...p,
-                          symbols: p.symbols.filter((s) => s.id !== sym.id),
-                        }))
-                      }
-                      aria-label="删除符号"
-                    >
-                      <Trash2 className="h-3.5 w-3.5 text-[var(--mk-status-error)]" />
-                    </Button>
-                  </div>
-                ))}
-              </div>
-            )}
-
-            <div className="grid grid-cols-1 gap-2 md:grid-cols-6 rounded-[var(--mk-radius-sm)] border border-dashed border-[var(--mk-border-strong)] p-2.5">
-              <Input
-                value={newSymId}
-                onChange={(e) => setNewSymId(e.target.value)}
-                placeholder="ID 如 bat_pct"
-                className="font-mono text-[11px]"
-              />
-              <Input
-                value={newSymLabel}
-                onChange={(e) => setNewSymLabel(e.target.value)}
-                placeholder="显示名 如 电池电量"
-                className="text-[11px]"
-              />
-              <SimpleSelect
-                value={newSymType}
-                onValueChange={(v) => setNewSymType(v as FlowValueType)}
-                options={[
-                  { value: "float", label: "float" },
-                  { value: "int32", label: "int32" },
-                  { value: "bool", label: "bool" },
-                  { value: "color", label: "color" },
-                  { value: "text", label: "text" },
-                ]}
-              />
-              <Input
-                value={newSymExpr}
-                onChange={(e) => setNewSymExpr(e.target.value)}
-                placeholder="表达式 ::g_bat->Get()"
-                className="font-mono text-[11px] md:col-span-2"
-              />
-              <div className="flex items-center gap-1.5">
-                <Input
-                  value={newSymInc}
-                  onChange={(e) => setNewSymInc(e.target.value)}
-                  placeholder="include"
-                  className="font-mono text-[11px]"
-                />
-                <button
-                  type="button"
-                  onClick={() => setNewSymLang((l) => (l === "cpp" ? "c" : "cpp"))}
-                  className="shrink-0 rounded border border-[var(--mk-border-subtle)] px-1.5 py-1 text-[10px] font-mono cursor-pointer"
-                >
-                  {newSymLang}
-                </button>
-                <Button variant="primary" size="sm" onClick={handleAddSymbol}>
-                  <Plus className="h-3.5 w-3.5" />
-                </Button>
-              </div>
-            </div>
-          </div>
+    <div className="h-full min-w-0 flex-1 overflow-y-auto p-4 pb-16 text-xs text-[var(--mk-text-primary)]">
+      <div className="mx-auto max-w-[1240px] divide-y divide-[var(--mk-border-subtle)] rounded-[var(--mk-radius-md)] border border-[var(--mk-border-subtle)] bg-[var(--mk-bg-panel)]">
+        <section className="space-y-3 p-4">
+          <h3 className="text-sm font-semibold">1. 谁提供业务数据？</h3>
+          <Choice value={mode} options={architectures} onChange={chooseMode} />
+          <CallSummary profile={profile} />
+          <Naming />
         </section>
-      ) : (
-        <section className="rounded-[var(--mk-radius-md)] border border-[var(--mk-border-subtle)] bg-[var(--mk-bg-panel)] p-4 space-y-2">
-          <h3 className="text-sm font-semibold text-[var(--mk-text-primary)]">
-            3. 纯数据 / API 模式已启用
-          </h3>
-          <p className="text-xs text-[var(--mk-text-secondary)]">
-            生成代码不依赖任何用户头文件或全局变量，初始化时通过 <code>{profile.prefix}_port_t</code> 注入通信回调，并在「节点编排」页定义对外公开接口函数（支持单接口扇出更新多个图元）。
+        <section className="space-y-3 p-4">
+          <h3 className="text-sm font-semibold">2. 谁负责封帧？</h3>
+          <Choice value={transport.kind} options={channels} onChange={chooseChannel} />
+          <p className="leading-relaxed text-[var(--mk-text-secondary)]">
+            {transport.kind === "payload"
+              ? <>UI 交付命令号 <code>0x0301</code>、含交互头的载荷 <code>data</code> 和载荷字节数 <code>len</code>。外层帧头、校验和包序均由协议库处理。</>
+              : <>UI 交付以 <code>0xA5</code> 开头的整帧 <code>buf</code> 和整帧字节数 <code>len</code>，负责 CRC 和序号，串口只写字节。共享串口时须统一分配序号。</>}
+            缓冲区仅在调用期间有效。
           </p>
         </section>
-      )}
-
-      {/* 第 4 步：高级运行时、帧与编码选项（折叠面板） */}
-      <section className="rounded-[var(--mk-radius-md)] border border-[var(--mk-border-subtle)] bg-[var(--mk-bg-panel)]">
-        <button
-          type="button"
-          onClick={() => setAdvancedOpen((v) => !v)}
-          className="flex w-full items-center justify-between px-4 py-3 text-left text-xs font-semibold text-[var(--mk-text-primary)] cursor-pointer hover:bg-[var(--mk-bg-surface)]/50 rounded-[var(--mk-radius-md)]"
-        >
-          <span>4. 高级运行时钩子、文字编码与导出画面过滤</span>
-          <ChevronDown
-            className={cn(
-              "h-4 w-4 text-[var(--mk-text-muted)] transition-transform",
-              advancedOpen && "rotate-180",
-            )}
-          />
-        </button>
-
-        {advancedOpen && (
-          <div className="border-t border-[var(--mk-border-subtle)] p-4 space-y-4">
-            <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-              <div className="space-y-1">
-                <label className="text-[11px] text-[var(--mk-text-secondary)]">文字编码 (text_encoding)</label>
-                <SimpleSelect
-                  value={profile.text_encoding}
-                  onValueChange={(val) =>
-                    updateProfile((p) => ({ ...p, text_encoding: val as ProfileTextEncoding }))
-                  }
-                  options={[
-                    { value: "utf8", label: "UTF-8（推荐，兼容 2027 裁判系统）" },
-                    { value: "utf16le", label: "UTF-16LE（宽字符）" },
-                  ]}
-                />
-              </div>
-              <div className="space-y-1">
-                <label className="text-[11px] text-[var(--mk-text-secondary)]">最大单帧字节 (max_frame)</label>
-                <Input
-                  type="number"
-                  min={32}
-                  max={256}
-                  value={profile.transport.max_frame ?? 128}
-                  onChange={(e) =>
-                    updateProfile((p) => ({
-                      ...p,
-                      transport: {
-                        ...p.transport,
-                        max_frame: Math.max(32, Math.min(256, Number(e.target.value) || 128)),
-                      },
-                    }))
-                  }
-                />
-              </div>
-              <div className="space-y-1">
-                <label className="text-[11px] text-[var(--mk-text-secondary)]">启动默认画面 (start_frame)</label>
-                <SimpleSelect
-                  value={profile.start_frame ?? "__auto__"}
-                  onValueChange={(val) =>
-                    updateProfile((p) => ({
-                      ...p,
-                      start_frame: val === "__auto__" ? undefined : val,
-                    }))
-                  }
-                  options={[
-                    { value: "__auto__", label: "默认首个画面" },
-                    ...doc.frames.map((f) => ({ value: f.name, label: f.name })),
-                  ]}
-                />
-              </div>
+        <section className="min-w-0 space-y-4 p-4">
+          <h3 className="flex flex-wrap items-center gap-2 text-sm font-semibold">3. 参数从哪里来？<Badge tone="accent">{architectures[mode][0]}</Badge></h3>
+          <HostBindings />
+          <BindingRows onOpenCodeFile={onOpenCodeFile} />
+          {mode === "mapping" && <Libraries />}
+        </section>
+        <details className="p-4">
+          <summary className="cursor-pointer text-sm font-semibold">4. 运行选项、文字编码与画面范围</summary>
+          <RuntimeOptions />
+        </details>
+      </div>
+      <Dialog open={!!pending} onOpenChange={(open) => { if (!open) setPending(null); }}>
+        {pending && (
+          <DialogContent
+            title={`切换为「${"preset" in pending.change ? architectures[pending.change.preset.mode][0] : channels[pending.change.kind][0]}」？`}
+            description={"preset" in pending.change
+              ? "将清除以下架构专属配置。前缀、封帧通道、运行选项、画面、手写文件和基底覆写不变。"
+              : "将清除以下发送配置。业务图、运行时和手写文件不变。"}
+          >
+            <ul className="max-h-[40vh] list-disc space-y-1 overflow-auto break-all pl-4 text-xs">
+              {pending.items.map((item, i) => <li key={i}>{item}</li>)}
+            </ul>
+            <div className="mt-4 flex justify-end gap-2">
+              <Button onClick={() => setPending(null)}>取消</Button>
+              <Button variant="danger" onClick={() => apply(pending.change)}>清除并切换</Button>
             </div>
-
-            <div className="space-y-1.5">
-              <div className="text-[11px] text-[var(--mk-text-secondary)]">
-                导出画面过滤（不勾选任何项表示导出全部 {doc.frames.length} 个画面）：
-              </div>
-              <div className="flex flex-wrap gap-2">
-                {doc.frames.map((f) => {
-                  const selected = profile.frames.includes(f.name);
-                  return (
-                    <button
-                      key={f.id}
-                      type="button"
-                      onClick={() =>
-                        updateProfile((p) => ({
-                          ...p,
-                          frames: selected
-                            ? p.frames.filter((name) => name !== f.name)
-                            : [...p.frames, f.name],
-                        }))
-                      }
-                      className={cn(
-                        "rounded-[var(--mk-radius-sm)] border px-2.5 py-1 text-xs cursor-pointer transition-colors",
-                        selected
-                          ? "border-[var(--mk-accent-primary)] bg-[var(--mk-accent-primary-tint)] text-[var(--mk-accent-primary)] font-medium"
-                          : "border-[var(--mk-border-subtle)] bg-[var(--mk-bg-surface)] text-[var(--mk-text-secondary)]",
-                      )}
-                    >
-                      {f.name}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            {profile.mode === "mapping" && (
-              <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
-                <SymbolRefEditor
-                  title="runtime.port_ready（可选）"
-                  hint="返回非 0 允许发送，0 则延迟本轮"
-                  value={profile.runtime.port_ready}
-                  placeholderExpr="BOARD_UART2.gState == HAL_UART_STATE_READY"
-                  allowOptional
-                  onChange={(next) =>
-                    updateProfile((p) => ({ ...p, runtime: { ...p.runtime, port_ready: next } }))
-                  }
-                />
-                <SymbolRefEditor
-                  title="runtime.lock（可选临界区加锁）"
-                  hint="例如 FreeRTOS taskENTER_CRITICAL()"
-                  value={profile.runtime.lock}
-                  placeholderExpr="taskENTER_CRITICAL()"
-                  allowOptional
-                  onChange={(next) =>
-                    updateProfile((p) => ({ ...p, runtime: { ...p.runtime, lock: next } }))
-                  }
-                />
-                <SymbolRefEditor
-                  title="runtime.unlock（可选临界区解锁）"
-                  hint="例如 FreeRTOS taskEXIT_CRITICAL()"
-                  value={profile.runtime.unlock}
-                  placeholderExpr="taskEXIT_CRITICAL()"
-                  allowOptional
-                  onChange={(next) =>
-                    updateProfile((p) => ({ ...p, runtime: { ...p.runtime, unlock: next } }))
-                  }
-                />
-              </div>
-            )}
-          </div>
+          </DialogContent>
         )}
-      </section>
+      </Dialog>
     </div>
   );
 }
