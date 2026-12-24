@@ -12,8 +12,8 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::archive::unpack::validate_archive_entry_name;
 use crate::archive::{
-    CODEGEN_CODE_PREFIX, CODEGEN_LIB_PREFIX, CODEGEN_PREFIX, CODEGEN_PROFILE_ENTRY,
-    DESIGN_ENTRY, HISTORY_INDEX_ENTRY, MANIFEST_ENTRY, MAX_CODEGEN_ENTRY_BYTES,
+    CODEGEN_CODE_PREFIX, CODEGEN_LIB_PREFIX, CODEGEN_PREFIX, CODEGEN_PROFILE_ENTRY, DESIGN_ENTRY,
+    HISTORY_INDEX_ENTRY, MANIFEST_ENTRY, MAX_CODEGEN_ENTRY_BYTES,
 };
 use crate::error::{AppError, AppResult};
 use crate::model::{
@@ -169,8 +169,12 @@ fn write_codegen_entry(
     content: &str,
 ) -> AppResult<()> {
     validate_archive_entry_name(&entry_name)?;
-    let normalized = normalize_lf(content);
-    let bytes = normalized.into_bytes();
+    // 未经编辑的旧配置（包括无法解析的原稿）不得在另存时被改写。
+    let bytes = if entry_name == CODEGEN_PROFILE_ENTRY {
+        content.as_bytes().to_vec()
+    } else {
+        normalize_lf(content).into_bytes()
+    };
     if bytes.len() > MAX_CODEGEN_ENTRY_BYTES {
         return Err(AppError::SecurityViolation(format!(
             "codegen 条目 {entry_name} 超过单文件 1 MB 上限 ({} B)",
@@ -235,21 +239,14 @@ pub fn save_mkui_archive_with_codegen(
                 &bundle.profile_toml,
             )?;
         }
-        for (rel_path, content) in &bundle.code_files {
-            let trimmed = rel_path.trim_start_matches('/');
-            write_codegen_entry(
-                &mut entries,
-                format!("{CODEGEN_CODE_PREFIX}{trimmed}"),
-                content,
-            )?;
-        }
-        for (rel_path, content) in &bundle.lib_overrides {
-            let trimmed = rel_path.trim_start_matches('/');
-            write_codegen_entry(
-                &mut entries,
-                format!("{CODEGEN_LIB_PREFIX}{trimmed}"),
-                content,
-            )?;
+        for (prefix, files) in [
+            (CODEGEN_CODE_PREFIX, &bundle.code_files),
+            (CODEGEN_LIB_PREFIX, &bundle.lib_overrides),
+        ] {
+            for (rel_path, content) in files {
+                validate_archive_entry_name(rel_path)?;
+                write_codegen_entry(&mut entries, format!("{prefix}{rel_path}"), content)?;
+            }
         }
     }
 
