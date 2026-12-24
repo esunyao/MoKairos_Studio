@@ -6,8 +6,10 @@ use std::process::Command;
 use mokairos_codegen::archive::pack::save_mkui_archive_with_codegen;
 use mokairos_codegen::model::{CodegenBundle, MkuiDocument, MkuiFrame, MkuiGraphic, MkuiGroup};
 use mokairos_codegen::profile::{
-    FlowEdge, FlowGraph, FlowNode, SymbolDecl, SymbolLang, SymbolRef, FlowValueType, get_preset,
+    CallArg, CallSpec, CodegenMode, CodegenProfile, FlowEdge, FlowGraph, FlowNode, FlowValueType,
+    ModeOrRef, SymbolDecl, SymbolLang, SymbolRef, TransportKind, get_preset,
 };
+use serde_json::json;
 
 fn demo_doc() -> MkuiDocument {
     MkuiDocument {
@@ -78,7 +80,7 @@ fn demo_doc() -> MkuiDocument {
                         x: 700,
                         y: 290,
                         font_size: 16,
-                        text: "CAP".into(),
+                        text: "CAP-12345678901234567890123456".into(),
                     },
                 ],
             },
@@ -119,547 +121,698 @@ fn cli_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_mokairos-ui"))
 }
 
-fn run_cli(args: &[&str]) {
-    let out = Command::new(cli_bin()).args(args).output().unwrap();
-    if !out.status.success() {
-        panic!(
-            "mokairos-ui {:?} failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+fn run(cmd: &mut Command) -> String {
+    let out = cmd.output().unwrap_or_else(|e| panic!("{cmd:?}: {e}"));
+    assert!(
+        out.status.success(),
+        "{cmd:?}: {}\n{}\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn outputs(mkui: &Path) -> String {
+    run(Command::new(cli_bin())
+        .args(["list-outputs", "--mkui"])
+        .arg(mkui))
+}
+
+fn cpp_value(expr: &str) -> SymbolRef {
+    SymbolRef {
+        expr: Some(expr.into()),
+        lang: SymbolLang::Cpp,
+        include: Some("vehicle_ui.hpp".into()),
+        ..Default::default()
+    }
+}
+
+fn arg(name: &str, ty: &str, source: &str) -> CallArg {
+    CallArg {
+        name: name.into(),
+        arg_type: ty.into(),
+        source: (!source.is_empty()).then(|| source.into()),
+    }
+}
+
+fn call(lang: SymbolLang, callee: &str, args: Vec<CallArg>, result: Option<&str>) -> SymbolRef {
+    let header = match lang {
+        SymbolLang::C => "board_io.h",
+        SymbolLang::Cpp => "vehicle_ui.hpp",
+    };
+    SymbolRef {
+        lang,
+        include: Some(header.into()),
+        call: Some(CallSpec {
+            callee: callee.into(),
             args,
-            out.status.code(),
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
+            result: result.map(str::to_owned),
+        }),
+        ..Default::default()
     }
 }
 
-fn compile_and_run_c_and_cpp(
-    gen_dir: &Path,
-    mock_inc: &Path,
-    harness_c: &Path,
-    harness_cpp: &Path,
-    extra_c_sources: &[&Path],
-    extra_cpp_sources: &[&Path],
-) {
-    let inc_dir = gen_dir.join("include");
-    let exe_c = gen_dir.join("test_c.exe");
-    let exe_cpp = gen_dir.join("test_cpp.exe");
-
-    // 1. 编译 C11 核心 + C 夹具（若存在非空 bind.cpp 则先以 C++20 编成 .o 再链接）
-    let bind_cpp = gen_dir.join("mk_hud_bind.cpp");
-    let runtime_o = gen_dir.join("runtime.o");
-    let layout_o = gen_dir.join("layout.o");
-    let gen_o = gen_dir.join("gen.o");
-    let bind_o = gen_dir.join("bind.o");
-    let harness_c_o = gen_dir.join("harness_c.o");
-
-    for (src, obj) in [
-        (gen_dir.join("mk_hud_runtime.c"), &runtime_o),
-        (gen_dir.join("mk_hud_layout.c"), &layout_o),
-        (gen_dir.join("mk_hud_gen.c"), &gen_o),
-        (harness_c.to_path_buf(), &harness_c_o),
-    ] {
-        let out = Command::new("gcc")
-            .args([
-                "-std=c11",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                "-I",
-                inc_dir.to_str().unwrap(),
-                "-I",
-                mock_inc.to_str().unwrap(),
-                "-c",
-                src.to_str().unwrap(),
-                "-o",
-                obj.to_str().unwrap(),
-            ])
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "gcc failed on {}:\n{}",
-            src.display(),
-            String::from_utf8_lossy(&out.stderr)
-        );
+fn node(id: &str, kind: &str, reference: Option<&str>, params: serde_json::Value) -> FlowNode {
+    FlowNode {
+        id: id.into(),
+        kind: kind.into(),
+        node_ref: reference.map(str::to_owned),
+        params,
+        label: None,
+        position: None,
     }
-
-    let out_bind = Command::new("g++")
-        .args([
-            "-std=c++20",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-fno-exceptions",
-            "-I",
-            inc_dir.to_str().unwrap(),
-            "-I",
-            mock_inc.to_str().unwrap(),
-            "-c",
-            bind_cpp.to_str().unwrap(),
-            "-o",
-            bind_o.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        out_bind.status.success(),
-        "g++ failed on bind.cpp:\n{}",
-        String::from_utf8_lossy(&out_bind.stderr)
-    );
-
-    let mut link_args = vec![
-        "-std=c++20".to_string(),
-        "-Wall".to_string(),
-        "-Wextra".to_string(),
-        "-Werror".to_string(),
-        "-fno-exceptions".to_string(),
-        "-I".to_string(),
-        inc_dir.to_str().unwrap().to_string(),
-        "-I".to_string(),
-        mock_inc.to_str().unwrap().to_string(),
-        runtime_o.to_str().unwrap().to_string(),
-        layout_o.to_str().unwrap().to_string(),
-        gen_o.to_str().unwrap().to_string(),
-        bind_o.to_str().unwrap().to_string(),
-        harness_c_o.to_str().unwrap().to_string(),
-    ];
-    for p in extra_c_sources {
-        link_args.push(p.to_str().unwrap().to_string());
-    }
-    for p in extra_cpp_sources {
-        link_args.push(p.to_str().unwrap().to_string());
-    }
-    link_args.push("-o".to_string());
-    link_args.push(exe_c.to_str().unwrap().to_string());
-
-    let out_link = Command::new("g++").args(&link_args).output().unwrap();
-    assert!(
-        out_link.status.success(),
-        "link C harness failed:\n{}",
-        String::from_utf8_lossy(&out_link.stderr)
-    );
-
-    let run_c = Command::new(&exe_c).output().unwrap();
-    assert!(
-        run_c.status.success(),
-        "C harness execution failed:\nstdout:{}\nstderr:{}",
-        String::from_utf8_lossy(&run_c.stdout),
-        String::from_utf8_lossy(&run_c.stderr)
-    );
-
-    // 2. C++20 夹具编译链接运行（测试 cpp_wrapper.hpp 与 C/C++ 混编）
-    let mut cpp_args = vec![
-        "-std=c++20".to_string(),
-        "-Wall".to_string(),
-        "-Wextra".to_string(),
-        "-Werror".to_string(),
-        "-fno-exceptions".to_string(),
-        "-I".to_string(),
-        inc_dir.to_str().unwrap().to_string(),
-        "-I".to_string(),
-        mock_inc.to_str().unwrap().to_string(),
-        harness_cpp.to_str().unwrap().to_string(),
-        runtime_o.to_str().unwrap().to_string(),
-        layout_o.to_str().unwrap().to_string(),
-        gen_o.to_str().unwrap().to_string(),
-        bind_o.to_str().unwrap().to_string(),
-    ];
-    for p in extra_cpp_sources {
-        cpp_args.push(p.to_str().unwrap().to_string());
-    }
-    cpp_args.push("-o".to_string());
-    cpp_args.push(exe_cpp.to_str().unwrap().to_string());
-
-    let out_cpp = Command::new("g++").args(&cpp_args).output().unwrap();
-    assert!(
-        out_cpp.status.success(),
-        "g++ C++20 harness failed:\n{}",
-        String::from_utf8_lossy(&out_cpp.stderr)
-    );
-    let run_cpp = Command::new(&exe_cpp).output().unwrap();
-    assert!(
-        run_cpp.status.success(),
-        "C++20 harness execution failed:\n{}",
-        String::from_utf8_lossy(&run_cpp.stderr)
-    );
 }
 
-#[test]
-fn generic_c_api_preset_compiles_and_verifies_protocol_and_state_machine() {
-    let dir = tempfile::tempdir().unwrap();
-    let doc = demo_doc();
+fn edge(from: &str, to: &str) -> FlowEdge {
+    FlowEdge {
+        id: None,
+        from: from.into(),
+        to: to.into(),
+    }
+}
 
-    let mut profile = get_preset("generic-c").unwrap().profile;
-    profile.cpp_wrapper = true;
-    profile.flows.insert(
-        "bat_flow".into(),
-        FlowGraph {
-            nodes: vec![
-                FlowNode {
-                    id: "entry".into(),
-                    kind: "api_entry".into(),
-                    node_ref: None,
-                    label: None,
-                    params: serde_json::json!({
-                        "name": "update_battery",
-                        "group": "power",
-                        "public": true,
-                        "args": [{ "name": "pct", "type": "float" }]
-                    }),
-                    position: None,
-                },
-                FlowNode {
-                    id: "scale".into(),
-                    kind: "code_fn".into(),
-                    node_ref: Some("to_volts".into()),
-                    label: None,
-                    params: serde_json::json!({}),
-                    position: None,
-                },
-                FlowNode {
-                    id: "col".into(),
-                    kind: "threshold_color".into(),
-                    node_ref: None,
-                    label: None,
-                    params: serde_json::json!({
-                        "steps": [[0.8, "green"], [0.2, "orange"]],
-                        "else": "pink"
-                    }),
-                    position: None,
-                },
-                FlowNode {
-                    id: "s_bar".into(),
-                    kind: "graphic_sink".into(),
-                    node_ref: Some("battery.bar.percent".into()),
-                    label: None,
-                    params: serde_json::json!({}),
-                    position: None,
-                },
-                FlowNode {
-                    id: "s_col".into(),
-                    kind: "graphic_sink".into(),
-                    node_ref: Some("battery.bar.color".into()),
-                    label: None,
-                    params: serde_json::json!({}),
-                    position: None,
-                },
-                FlowNode {
-                    id: "s_num".into(),
-                    kind: "graphic_sink".into(),
-                    node_ref: Some("battery.pct.value".into()),
-                    label: None,
-                    params: serde_json::json!({}),
-                    position: None,
-                },
-            ],
-            edges: vec![
-                FlowEdge { id: None, from: "entry.arg0".into(), to: "s_bar.in".into() },
-                FlowEdge { id: None, from: "entry.arg0".into(), to: "col.in".into() },
-                FlowEdge { id: None, from: "col.out".into(), to: "s_col.in".into() },
-                FlowEdge { id: None, from: "entry.arg0".into(), to: "scale.pct".into() },
-                FlowEdge { id: None, from: "scale.out".into(), to: "s_num.in".into() },
-            ],
-            layout: BTreeMap::new(),
-        },
-    );
+fn sink(id: &str, graphic: &str, field: &str) -> FlowNode {
+    node(
+        id,
+        "graphic_sink",
+        Some(&format!("battery.{graphic}.{field}")),
+        json!({"frameId":"f_battle", "graphicId":graphic, "field":field}),
+    )
+}
 
-    let mut code_files = BTreeMap::new();
-    code_files.insert(
-        "nodes.c".into(),
-        "float to_volts(float pct) { return 20.0f + pct * 6.0f; }\n".into(),
-    );
+fn battery_profile(mode: CodegenMode, kind: TransportKind) -> CodegenProfile {
+    use SymbolLang::Cpp;
+    let preset = match mode {
+        CodegenMode::Api => "generic-c",
+        CodegenMode::Mapping => "generic-mapping",
+    };
+    let mut profile = get_preset(preset).unwrap().profile;
+    assert_eq!(profile.mode, mode);
+    assert_eq!(profile.schema, 2);
+    profile.transport.kind = kind;
+    let mut graph = FlowGraph::default();
+    let pct = match mode {
+        CodegenMode::Api => {
+            graph.nodes.push(node(
+                "entry",
+                "api_entry",
+                None,
+                json!({
+                    "name":"update_battery", "group":"power",
+                    "args":[{"name":"pct","type":"float"}, {"name":"gain","type":"float"},
+                            {"name":"offset","type":"float"}]
+                }),
+            ));
+            graph.nodes.push(node(
+                "value",
+                "code_fn",
+                Some("scaled"),
+                json!({"file":"logic/power.c"}),
+            ));
+            // The graph's connection order is deliberately not the C argument order.
+            graph.edges.extend([
+                edge("entry.offset", "value.offset"),
+                edge("entry.pct", "value.raw"),
+                edge("entry.gain", "value.gain"),
+            ]);
+            "entry.pct"
+        }
+        CodegenMode::Mapping => {
+            match kind {
+                TransportKind::Payload => {
+                    profile.transport.send = Some(call(
+                        Cpp,
+                        "::vehicle::link->Transmit",
+                        vec![
+                            arg("cmd", "uint16_t", "cmd_id"),
+                            arg("payload", "const void*", "data"),
+                            arg("length", "size_t", "len"),
+                        ],
+                        Some("payload_plus_9"),
+                    ));
+                    profile.runtime.robot_id =
+                        Some(cpp_value("::vehicle::protocol.robot_status.robot_id"));
+                    profile.runtime.online =
+                        Some(call(Cpp, "::vehicle::link->IsOnline", vec![], None));
+                }
+                TransportKind::Frame => {
+                    profile.transport.write = Some(call(
+                        Cpp,
+                        "::vehicle::uart->Write",
+                        vec![
+                            arg("buffer", "const uint8_t*", "buf"),
+                            arg("count", "uint32_t", "len"),
+                        ],
+                        Some("bytes"),
+                    ));
+                    profile.runtime.robot_id = Some(call(Cpp, "::vehicle::RobotId", vec![], None));
+                }
+            }
+            profile.symbols = vec![
+                SymbolDecl {
+                    id: "charge".into(),
+                    label: "电量".into(),
+                    value_type: FlowValueType::Float,
+                    target_ref: cpp_value("::vehicle::battery.pct"),
+                },
+                SymbolDecl {
+                    id: "reading".into(),
+                    label: "电压".into(),
+                    value_type: FlowValueType::Float,
+                    target_ref: call(
+                        Cpp,
+                        "::vehicle::battery.sample",
+                        vec![
+                            arg("raw", "float", ""),
+                            arg("gain", "float", ""),
+                            arg("offset", "float", ""),
+                        ],
+                        None,
+                    ),
+                },
+            ];
+            graph.nodes.extend([
+                node("charge", "symbol_source", Some("symbol:charge"), json!({})),
+                node("gain", "const", None, json!({"type":"float", "value":8.0})),
+                node(
+                    "offset",
+                    "const",
+                    None,
+                    json!({"type":"float", "value":20.0}),
+                ),
+                node("value", "external_fn", Some("symbol:reading"), json!({})),
+            ]);
+            graph.edges.extend([
+                edge("offset.out", "value.offset"),
+                edge("charge.out", "value.raw"),
+                edge("gain.out", "value.gain"),
+            ]);
+            "charge.out"
+        }
+    };
+    graph.nodes.extend([
+        node(
+            "shade",
+            "code_fn",
+            Some("battery_color"),
+            json!({"file":"logic/power.c"}),
+        ),
+        sink("number", "pct", "value"),
+        sink("bar", "bar", "percent"),
+        sink("color", "bar", "color"),
+    ]);
+    graph.edges.extend([
+        edge("value.out", "shade.voltage"),
+        edge("value.out", "number.in"),
+        edge(pct, "bar.in"),
+        edge("shade.out", "color.in"),
+    ]);
+    profile.flows.insert("power".into(), graph);
+    profile
+}
+
+fn save_design(path: &Path, doc: &MkuiDocument, profile: &CodegenProfile) {
     let bundle = CodegenBundle {
-        profile_toml: toml::to_string(&profile).unwrap(),
-        code_files,
+        profile_toml: toml::to_string(profile).unwrap(),
+        code_files: BTreeMap::from([
+            ("logic/power.c".into(), include_str!("host/power.c").into()),
+            ("logic/power.h".into(), include_str!("host/power.h").into()),
+        ]),
         lib_overrides: BTreeMap::new(),
     };
+    save_mkui_archive_with_codegen(path, doc, None, Some(&bundle)).unwrap();
+}
 
-    let mkui_path = dir.path().join("generic.mkui");
-    save_mkui_archive_with_codegen(&mkui_path, &doc, None, Some(&bundle)).unwrap();
+fn is_source(path: &str) -> bool {
+    path.ends_with(".c") || path.ends_with(".cpp")
+}
 
-    let gen_dir = dir.path().join("gen");
-    let custom_dir = dir.path().join("custom");
-    run_cli(&[
-        "generate",
-        "--mkui",
-        mkui_path.to_str().unwrap(),
-        "--out",
-        gen_dir.to_str().unwrap(),
-    ]);
-    run_cli(&[
-        "scaffold",
-        "--mkui",
-        mkui_path.to_str().unwrap(),
-        "--custom-dir",
-        custom_dir.to_str().unwrap(),
-    ]);
-    assert!(custom_dir.join("mk_hud_custom.c").exists());
-
-    let mock_inc = dir.path().join("mock_inc");
-    fs::create_dir_all(&mock_inc).unwrap();
-
-    let harness_c = dir.path().join("harness.c");
-    fs::write(
-        &harness_c,
-        r#"
-#include <assert.h>
-#include <string.h>
-#include "mk_hud.h"
-
-typedef struct {
-    uint16_t cmd_id;
-    size_t len;
-    uint8_t data[128];
-} captured_tx_t;
-
-static captured_tx_t g_tx[16];
-static size_t g_tx_count = 0;
-static uint16_t g_rid = 0;
-static int g_online = 0;
-static int g_ready = 1;
-static mk_hud_tx_t g_next_tx = MK_HUD_TX_ACCEPTED;
-
-static mk_hud_tx_t mock_send(void* ctx, uint16_t cmd_id, const uint8_t* data, size_t len) {
-    (void)ctx;
-    if (g_next_tx != MK_HUD_TX_ACCEPTED) {
-        return g_next_tx;
+fn compile_and_run_c_and_cpp(root: &Path, manifest: &str, defines: &[&str]) {
+    let generated = root.join("generated");
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/host");
+    let mut objects = Vec::new();
+    let compile = |relative: &str, src: &Path, user_fixture: bool| {
+        let obj = root.join("obj").join(format!("{relative}.o"));
+        fs::create_dir_all(obj.parent().unwrap()).unwrap();
+        let mut cmd = if relative.ends_with(".cpp") {
+            let mut cpp = Command::new("g++");
+            cpp.args(["-std=c++20", "-fno-exceptions"]);
+            cpp
+        } else {
+            let mut c = Command::new("gcc");
+            c.arg("-std=c11");
+            c
+        };
+        if user_fixture {
+            cmd.args(defines);
+        }
+        run(cmd
+            .args(["-Wall", "-Wextra", "-Werror", "-I"])
+            .arg(generated.join("include"))
+            .arg("-I")
+            .arg(generated.join("code"))
+            .arg("-I")
+            .arg(&fixtures)
+            .arg("-c")
+            .arg(src)
+            .arg("-o")
+            .arg(&obj));
+        obj
+    };
+    for rel in manifest.lines() {
+        let path = generated.join(rel);
+        assert!(path.is_file(), "missing {}", path.display());
+        if !rel.ends_with(".stamp") {
+            let content = fs::read_to_string(&path).unwrap();
+            assert!(
+                content.ends_with('\n') && !content.contains('\r'),
+                "{rel}: expected LF"
+            );
+        }
+        if is_source(rel) {
+            objects.push(compile(rel, &path, false));
+        }
     }
-    assert(g_tx_count < 16);
-    g_tx[g_tx_count].cmd_id = cmd_id;
-    g_tx[g_tx_count].len = len;
-    memcpy(g_tx[g_tx_count].data, data, len);
-    g_tx_count++;
-    return MK_HUD_TX_ACCEPTED;
+    let symbols = run(Command::new("nm")
+        .args(["-C", "--defined-only"])
+        .args(&objects));
+    assert!(
+        !symbols.contains("vehicle::"),
+        "generated objects own host definitions: {symbols}"
+    );
+    if !defines.contains(&"-DTEST_FRAME") {
+        for forbidden in [
+            "CRC8_TAB",
+            "CRC16_TAB",
+            "builtin_crc",
+            "g_seq",
+            "__rt_write",
+        ] {
+            assert!(
+                !symbols.contains(forbidden),
+                "payload owns {forbidden}: {symbols}"
+            );
+        }
+    }
+    for file in ["session.c", "vehicle.cpp"] {
+        objects.push(compile(file, &fixtures.join(file), true));
+    }
+    objects.push(compile(
+        "custom.c",
+        &root.join("custom/mk_hud_custom.c"),
+        true,
+    ));
+    let exe = root.join("session.exe");
+    run(Command::new("g++").args(&objects).arg("-o").arg(&exe));
+    run(&mut Command::new(exe));
 }
-static uint16_t mock_rid(void* ctx) { (void)ctx; return g_rid; }
-static int mock_online(void* ctx) { (void)ctx; return g_online; }
-static int mock_ready(void* ctx) { (void)ctx; return g_ready; }
 
-int main(void) {
-    mk_hud_port_t port = { mock_send, NULL, mock_rid, mock_online, mock_ready, NULL };
-    assert(mk_hud_init(&port) == 1);
-
-    /* 离线和无选手端(哨兵7)不应发送 */
-    assert(mk_hud_poll(0) == MK_HUD_POLL_IDLE);
-    g_online = 1;
-    g_rid = 7;
-    assert(mk_hud_poll(10) == MK_HUD_POLL_IDLE);
-    assert(g_tx_count == 0);
-
-    /* 3号步兵上线 -> ADDING（1字符包51B + 1两图包36B） */
-    g_rid = 3;
-    assert(mk_hud_poll(100) == MK_HUD_POLL_SENT);
-    assert(g_tx_count == 1);
-    assert(g_tx[0].cmd_id == 0x0301);
-    assert(g_tx[0].len == 51); /* 6 + 45 */
-
-    /* 最小发送间隔 34ms 限速 */
-    assert(mk_hud_poll(120) == MK_HUD_POLL_DEFERRED);
-
-    /* 串口忙退避 */
-    g_ready = 0;
-    assert(mk_hud_poll(150) == MK_HUD_POLL_DEFERRED);
-    g_ready = 1;
-
-    /* 发出第二包 Add -> 进入 ACTIVE */
-    assert(mk_hud_poll(150) == MK_HUD_POLL_SENT);
-    assert(g_tx_count == 2);
-    assert(g_tx[1].len == 36); /* 6 + 30 (0x0102) */
-    assert(mk_hud_is_ready() == 1);
-
-    /* API 扇出更新：pct=0.1 -> pink color + bar len + volts=20.6 */
-    assert(mk_hud_update_battery(0.1f) == 1);
-    g_next_tx = MK_HUD_TX_BUSY;
-    assert(mk_hud_poll(200) == MK_HUD_POLL_DEFERRED); /* BUSY 保留脏位 */
-    g_next_tx = MK_HUD_TX_ACCEPTED;
-    assert(mk_hud_poll(250) == MK_HUD_POLL_SENT);
-    assert(g_tx_count == 3);
-    /* op=2 (Modify) 应写入首图元 byte3 低 3 位 */
-    assert((g_tx[2].data[6 + 3] & 0x07u) == 2u);
-
-    /* 短写/错误进入 FAULT，掉线后恢复 */
-    assert(mk_hud_update_battery(0.9f) == 1);
-    g_next_tx = MK_HUD_TX_FAULT;
-    assert(mk_hud_poll(300) == MK_HUD_POLL_FAULT);
-    assert(mk_hud_poll(350) == MK_HUD_POLL_FAULT);
-    g_online = 0;
-    assert(mk_hud_poll(400) == MK_HUD_POLL_IDLE);
-    g_online = 1;
-    g_next_tx = MK_HUD_TX_ACCEPTED;
-    assert(mk_hud_poll(450) == MK_HUD_POLL_SENT); /* 重新进入 ADDING */
-    return 0;
+enum UartAdapter {
+    Context,
+    Bool,
 }
-"#,
-    )
-    .unwrap();
 
-    let harness_cpp = dir.path().join("harness.cpp");
-    fs::write(
-        &harness_cpp,
-        r#"
-#include <cassert>
-#include "mk_hud.hpp"
-
-static mk_hud_tx_t dummy_send(void*, uint16_t, const uint8_t*, size_t) { return MK_HUD_TX_ACCEPTED; }
-static uint16_t dummy_rid(void*) { return 3; }
-
-int main() {
-    mokairos::mk_hud::Port p{ dummy_send, nullptr, dummy_rid, nullptr, nullptr, nullptr };
-    assert(mokairos::mk_hud::Init(p) == 1);
-    assert(mokairos::mk_hud::Poll(100) == MK_HUD_POLL_SENT);
-    return 0;
-}
-"#,
-    )
-    .unwrap();
-
-    compile_and_run_c_and_cpp(&gen_dir, &mock_inc, &harness_c, &harness_cpp, &[], &[]);
+fn exercise_host(mut profile: CodegenProfile, variant: Option<UartAdapter>) {
+    use SymbolLang::{C, Cpp};
+    let mut defines = vec![];
+    if profile.transport.kind == TransportKind::Frame {
+        defines.push("-DTEST_FRAME");
+    }
+    if profile.mode == CodegenMode::Api {
+        defines.push("-DTEST_API");
+    } else {
+        profile.runtime.now_ms = Some(call(C, "ClockMs", vec![], None));
+        profile.runtime.port_ready = Some(call(C, "PortReady", vec![], None));
+        profile.runtime.lock = Some(call(C, "BoardLock", vec![], None));
+        profile.runtime.unlock = Some(call(C, "BoardUnlock", vec![], None));
+        if profile.transport.kind == TransportKind::Frame {
+            profile.runtime.online = Some(call(C, "IsConnected", vec![], None));
+        }
+    }
+    match variant {
+        Some(UartAdapter::Context) => {
+            defines.push("-DTEST_CONTEXT");
+            profile.transport.write = Some(call(
+                C,
+                "WriteRefereeUart",
+                vec![
+                    arg("context", "void*", "context:uart_ctx"),
+                    arg("buffer", "const uint8_t*", "buf"),
+                    arg("bytes", "size_t", "len"),
+                ],
+                Some("tx"),
+            ));
+            profile.transport.crc8 = ModeOrRef::Ref(call(
+                C,
+                "AppendHeaderCrc",
+                vec![
+                    arg("buffer", "uint8_t*", "buf"),
+                    arg("bytes", "size_t", "len"),
+                ],
+                None,
+            ));
+            profile.transport.crc16 = ModeOrRef::Ref(call(
+                C,
+                "AppendFrameCrc",
+                vec![
+                    arg("bytes", "uint32_t", "len"),
+                    arg("buffer", "uint8_t*", "buf"),
+                ],
+                None,
+            ));
+            profile.transport.seq = ModeOrRef::Ref(call(C, "NextSequence", vec![], None));
+        }
+        Some(UartAdapter::Bool) => {
+            defines.push("-DTEST_BOOL");
+            profile.transport.write = Some(call(
+                Cpp,
+                "::vehicle::uart->Accept",
+                vec![
+                    arg("bytes", "size_t", "len"),
+                    arg("buffer", "const void*", "buf"),
+                ],
+                Some("bool"),
+            ));
+        }
+        None => {}
+    }
+    profile.cpp_wrapper = true;
+    profile.custom_hooks = true;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mkui = root.join("battery.mkui");
+    let mut doc = demo_doc();
+    // Stress the layout tables without changing the first frame's two Add packets.
+    for i in 0..22 {
+        let mut dot = doc.frames[1].graphics[0].clone();
+        if let MkuiGraphic::Circle {
+            id, figure_name, ..
+        } = &mut dot
+        {
+            *id = format!("dot_{i}");
+            *figure_name = format!("D{i:02}");
+        }
+        doc.frames[1].graphics.push(dot);
+    }
+    save_design(&mkui, &doc, &profile);
+    let manifest = outputs(&mkui);
+    let generated = root.join("generated");
+    let custom = root.join("custom");
+    let generate = || {
+        run(Command::new(cli_bin())
+            .args(["generate", "--mkui"])
+            .arg(&mkui)
+            .arg("--out")
+            .arg(&generated));
+        run(Command::new(cli_bin())
+            .args(["scaffold", "--mkui"])
+            .arg(&mkui)
+            .arg("--custom-dir")
+            .arg(&custom));
+    };
+    generate();
+    let hook = custom.join("mk_hud_custom.c");
+    assert!(hook.is_file());
+    let implementation = include_str!("host/hooks.c");
+    fs::write(&hook, implementation).unwrap();
+    generate();
+    assert_eq!(fs::read_to_string(hook).unwrap(), implementation);
+    assert_eq!(
+        fs::read_to_string(generated.join("code/logic/power.c")).unwrap(),
+        include_str!("host/power.c").replace("\r\n", "\n")
+    );
+    assert_eq!(
+        generated.join("src/integration/mk_hud_bind.cpp").exists(),
+        profile.mode == CodegenMode::Mapping
+    );
+    compile_and_run_c_and_cpp(root, &manifest, &defines);
 }
 
 #[test]
-fn uicrm_new_and_legacy_presets_compile_zero_warning_with_cpp_shims() {
+fn api_payload() {
+    exercise_host(
+        battery_profile(CodegenMode::Api, TransportKind::Payload),
+        None,
+    );
+}
+
+#[test]
+fn api_frame() {
+    exercise_host(
+        battery_profile(CodegenMode::Api, TransportKind::Frame),
+        None,
+    );
+}
+
+#[test]
+fn mapping_payload() {
+    exercise_host(
+        battery_profile(CodegenMode::Mapping, TransportKind::Payload),
+        None,
+    );
+}
+
+#[test]
+fn mapping_uart() {
+    exercise_host(
+        battery_profile(CodegenMode::Mapping, TransportKind::Frame),
+        None,
+    );
+}
+
+#[test]
+fn mapping_uart_context_external_crc_and_seq() {
+    exercise_host(
+        battery_profile(CodegenMode::Mapping, TransportKind::Frame),
+        Some(UartAdapter::Context),
+    );
+}
+
+#[test]
+fn mapping_uart_bool_and_reordered_args() {
+    exercise_host(
+        battery_profile(CodegenMode::Mapping, TransportKind::Frame),
+        Some(UartAdapter::Bool),
+    );
+}
+
+const VEHICLE_REVISION: &str = "8001fdbd2e4436890bfbc336e71e8c821172ddb4";
+const VEHICLE_TARGETS: [(&str, CodegenMode, TransportKind); 3] = [
+    ("verify_api", CodegenMode::Api, TransportKind::Payload),
+    (
+        "verify_payload",
+        CodegenMode::Mapping,
+        TransportKind::Payload,
+    ),
+    ("verify_uart", CodegenMode::Mapping, TransportKind::Frame),
+];
+
+fn prepare_vehicle(source: &Path) {
+    let root_cmake = source.join("CMakeLists.txt");
+    let original = fs::read_to_string(&root_cmake).unwrap();
+    let edited = original
+        .replace("add_subdirectory(programs)", "add_subdirectory(verify)")
+        .replace("add_subdirectory(examples)", "");
+    assert!(
+        edited.contains("add_subdirectory(boards)") && edited.contains("add_subdirectory(verify)")
+    );
+    fs::write(root_cmake, edited).unwrap();
+    let verify = source.join("verify");
+    fs::create_dir(&verify).unwrap();
+    run(Command::new(cli_bin())
+        .args(["export-cmake", "--out"])
+        .arg(verify.join("MoKairosUI.cmake")));
+    let mut cmake = String::from("include(${CMAKE_CURRENT_SOURCE_DIR}/MoKairosUI.cmake)\n");
     let doc = demo_doc();
-
-    // 1. uicrm-new (payload + C++ shims + mapping flow)
-    {
-        let dir = tempfile::tempdir().unwrap();
-        let mut profile = get_preset("uicrm-new").unwrap().profile;
-        profile.symbols.push(SymbolDecl {
-            id: "bat_pct".into(),
-            label: "电量".into(),
-            value_type: FlowValueType::Float,
-            target_ref: SymbolRef {
-                symbol: None,
-                expr: Some("::g_battery->GetPercentage()".into()),
-                lang: SymbolLang::Cpp,
-                include: Some("mock_battery.hpp".into()),
-                decl: None,
-                optional: false,
-            },
-        });
-        profile.flows.insert(
-            "bat".into(),
-            FlowGraph {
-                nodes: vec![
-                    FlowNode {
-                        id: "s".into(),
-                        kind: "symbol_source".into(),
-                        node_ref: Some("symbol:bat_pct".into()),
-                        label: None,
-                        params: serde_json::json!({}),
-                        position: None,
-                    },
-                    FlowNode {
-                        id: "k".into(),
-                        kind: "graphic_sink".into(),
-                        node_ref: Some("battery.bar.percent".into()),
-                        label: None,
-                        params: serde_json::json!({}),
-                        position: None,
-                    },
-                ],
-                edges: vec![FlowEdge { id: None, from: "s.out".into(), to: "k.in".into() }],
-                layout: BTreeMap::new(),
-            },
+    for (name, mode, kind) in VEHICLE_TARGETS {
+        let target = verify.join(name);
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("main.cpp"), include_str!("vehicle/main.cpp")).unwrap();
+        fs::write(
+            target.join("vehicle_ui.hpp"),
+            include_str!("vehicle/vehicle_ui.hpp"),
+        )
+        .unwrap();
+        save_design(
+            &target.join("battery.mkui"),
+            &doc,
+            &battery_profile(mode, kind),
         );
-        let bundle = CodegenBundle {
-            profile_toml: toml::to_string(&profile).unwrap(),
-            code_files: BTreeMap::new(),
-            lib_overrides: BTreeMap::new(),
+        let define = match (mode, kind) {
+            (CodegenMode::Api, _) => "VEHICLE_API",
+            (_, TransportKind::Frame) => "VEHICLE_UART",
+            _ => "VEHICLE_PAYLOAD",
         };
-        let mkui_path = dir.path().join("new.mkui");
-        save_mkui_archive_with_codegen(&mkui_path, &doc, None, Some(&bundle)).unwrap();
-        let gen_dir = dir.path().join("gen");
-        run_cli(&["generate", "--mkui", mkui_path.to_str().unwrap(), "--out", gen_dir.to_str().unwrap()]);
-
-        let mock_inc = dir.path().join("mock_inc");
-        fs::create_dir_all(mock_inc.join("seasons/2027")).unwrap();
-        fs::write(mock_inc.join("FreeRTOS.h"), "void taskENTER_CRITICAL(void);\nvoid taskEXIT_CRITICAL(void);\n").unwrap();
-        fs::write(mock_inc.join("task.h"), "#include \"FreeRTOS.h\"\n").unwrap();
-        fs::write(mock_inc.join("bsp_os.h"), "#include <stdint.h>\nnamespace bsp { uint32_t GetHighresTickMilliSec(); }\n").unwrap();
-        fs::write(mock_inc.join("mock_battery.hpp"), "struct MockBat { float GetPercentage() { return 0.75f; } }; extern MockBat* g_battery;\n").unwrap();
-        fs::write(mock_inc.join("referee.h"), "#include <stddef.h>\n#include <stdint.h>\nstruct MockRef { size_t Transmit(uint16_t cmd, const void* p, size_t len); bool IsOnline(); }; extern MockRef* g_referee;\n").unwrap();
-        fs::write(mock_inc.join("seasons/2027/protocol.h"), "#include <stdint.h>\nstruct MockProto { struct { uint16_t robot_id; } robot_status; }; extern MockProto* g_referee_protocol;\n").unwrap();
-
-        let stub_cpp = dir.path().join("stub.cpp");
         fs::write(
-            &stub_cpp,
-            r#"
-#include "referee.h"
-#include "seasons/2027/protocol.h"
-#include "bsp_os.h"
-#include "mock_battery.hpp"
-extern "C" void taskENTER_CRITICAL(void) {}
-extern "C" void taskEXIT_CRITICAL(void) {}
-static MockBat s_bat; MockBat* g_battery = &s_bat;
-static MockProto s_proto{{3}}; MockProto* g_referee_protocol = &s_proto;
-size_t MockRef::Transmit(uint16_t, const void*, size_t len) { return len + 9; }
-bool MockRef::IsOnline() { return true; }
-static MockRef s_ref; MockRef* g_referee = &s_ref;
-namespace bsp { uint32_t GetHighresTickMilliSec() { return 200; } }
-"#,
+            target.join("CMakeLists.txt"),
+            format!(
+                r#"uicrm_add_arm_executable({name}
+    TARGET DJI_Board_TypeC_general
+    SOURCES main.cpp
+    INCLUDES "${{CMAKE_CURRENT_SOURCE_DIR}}"
+    DEFINES {define})
+mokairos_add_ui({name}_ui
+    MKUI "${{CMAKE_CURRENT_SOURCE_DIR}}/battery.mkui"
+    TARGET {name}.elf)
+"#
+            ),
         )
         .unwrap();
-        let harness_c = dir.path().join("h.c");
-        fs::write(&harness_c, "#include <assert.h>\n#include \"mk_hud.h\"\nint main(void){ assert(mk_hud_init()==1); assert(mk_hud_poll_auto()==MK_HUD_POLL_SENT); return 0; }\n").unwrap();
-        let harness_cpp = dir.path().join("h.cpp");
-        fs::write(&harness_cpp, "#include <cassert>\n#include \"mk_hud.h\"\nint main(){ assert(mk_hud_init()==1); return 0; }\n").unwrap();
-
-        compile_and_run_c_and_cpp(&gen_dir, &mock_inc, &harness_c, &harness_cpp, &[], &[&stub_cpp]);
+        cmake.push_str(&format!("add_subdirectory({name})\n"));
     }
+    fs::write(verify.join("CMakeLists.txt"), cmake).unwrap();
+}
 
-    // 2. uicrm-legacy (frame mode + 0xA5 CRC verification)
+fn verify_arm_outputs(source: &Path, build: &Path) {
+    let database: Vec<serde_json::Value> =
+        serde_json::from_slice(&fs::read(build.join("compile_commands.json")).unwrap()).unwrap();
+    for (name, mode, kind) in VEHICLE_TARGETS {
+        let target = build.join("verify").join(name);
+        let mkui = source.join("verify").join(name).join("battery.mkui");
+        for file in outputs(&mkui).lines().filter(|p| is_source(p)) {
+            let suffix = format!("/mokairos_ui/{name}_ui/{file}");
+            let mut commands = database.iter().filter(|row| {
+                row["file"]
+                    .as_str()
+                    .unwrap()
+                    .replace('\\', "/")
+                    .ends_with(&suffix)
+            });
+            let row = commands
+                .next()
+                .unwrap_or_else(|| panic!("not compiled: {suffix}"));
+            assert!(
+                commands.next().is_none(),
+                "compiled more than once: {suffix}"
+            );
+            let cmd = row["command"].as_str().unwrap();
+            for flag in [
+                "-mcpu=cortex-m4",
+                "-mfloat-abi=hard",
+                "-DSTM32F407xx",
+                "-Werror",
+            ] {
+                assert!(cmd.contains(flag), "missing {flag}: {cmd}");
+            }
+            assert!(
+                cmd.contains(&format!("{name}.elf.dir")),
+                "wrong owner: {cmd}"
+            );
+            if file.ends_with(".cpp") {
+                assert!(cmd.contains("-fno-exceptions"), "{cmd}");
+            }
+        }
+        for ext in ["elf", "bin", "hex", "map"] {
+            let artifact = target.join(format!("{name}.{ext}"));
+            assert!(
+                fs::metadata(&artifact).unwrap().len() > 0,
+                "empty {}",
+                artifact.display()
+            );
+        }
+        let elf = target.join(format!("{name}.elf"));
+        let map = fs::read(target.join(format!("{name}.map"))).unwrap();
+        let map = String::from_utf8_lossy(&map);
+        let nm = run(Command::new("arm-none-eabi-nm")
+            .args(["-C", "--defined-only"])
+            .arg(&elf));
+        for layout in ["mk_hud_fig_base", "mk_hud_frames", "mk_hud_packs"] {
+            assert!(map.contains(layout), "{name} missing {layout} in link map");
+            assert!(
+                nm.lines().any(|l| l.ends_with(&format!(" R {layout}"))),
+                "{name}: layout is not read-only: {layout}"
+            );
+        }
+        for (object, wanted) in [
+            ("vehicle::uart", true),
+            ("vehicle::link", kind == TransportKind::Payload),
+            ("vehicle::protocol", kind == TransportKind::Payload),
+            ("vehicle::battery", mode == CodegenMode::Mapping),
+        ] {
+            let copies = nm
+                .lines()
+                .filter(|l| l.split_whitespace().last() == Some(object))
+                .count();
+            assert_eq!(copies, wanted as usize, "{name}: {object}");
+        }
+        // STM32F4 的 Write<FromISR> 在任务上下文实例化为 Write<false>。
+        assert!(
+            nm.contains("bsp::UART::Write<false>("),
+            "{name}: missing task UART writer"
+        );
+        assert!(
+            nm.lines().any(|line| line.ends_with(" T mk_hud_poll")),
+            "{name}: missing poll"
+        );
+        assert_eq!(
+            nm.contains("referee::Referee::Transmit("),
+            kind == TransportKind::Payload,
+            "{name}"
+        );
+        assert_eq!(
+            nm.contains("mk_hud_update_battery"),
+            mode == CodegenMode::Api,
+            "{name}"
+        );
+        let size = run(Command::new("arm-none-eabi-size").arg(&elf));
+        let mut fields = size.lines().nth(1).unwrap().split_whitespace();
+        let mut next = || fields.next().unwrap().parse::<u64>().unwrap();
+        let (text, data, bss) = (next(), next(), next());
+        println!(
+            "{name}: Flash={} B (text+data), RAM={} B (data+bss)",
+            text + data,
+            data + bss
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires the pinned UICRM_REPO, CMake/Ninja and GNU Arm Embedded toolchain"]
+fn vehicle_arm_integration() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(
+        std::env::var_os("UICRM_REPO").expect("set UICRM_REPO relative to Studio or absolute"),
+    );
+    let workspace = tempfile::tempdir().unwrap();
+    let archive = workspace.path().join("vehicle.tar");
+    let source = workspace.path().join("src");
+    let build = workspace.path().join("build");
+    fs::create_dir(&source).unwrap();
+    run(Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["archive", "--format=tar"])
+        .arg(format!("--output={}", archive.display()))
+        .arg(VEHICLE_REVISION));
+    run(Command::new("tar")
+        .arg("-xf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(&source));
+    prepare_vehicle(&source);
+    run(Command::new("cmake")
+        .arg("-S")
+        .arg(&source)
+        .arg("-B")
+        .arg(&build)
+        .args([
+            "-G",
+            "Ninja",
+            "-DUICRM_BUILD_ARM=ON",
+            "-DMOKAIROS_UI_OFFLINE=ON",
+        ])
+        .arg(format!("-DMOKAIROS_UI_CLI={}", cli_bin().display())));
+    let log = run(Command::new("cmake")
+        .arg("--build")
+        .arg(&build)
+        .arg("--target")
+        .args(VEHICLE_TARGETS.map(|(name, _, _)| format!("{name}.elf")))
+        .args(["--parallel", "8"]));
+    for line in log
+        .lines()
+        .filter(|s| s.contains("Linking") || s.contains("RAM:") || s.contains("FLASH:"))
     {
-        let dir = tempfile::tempdir().unwrap();
-        let profile = get_preset("uicrm-legacy").unwrap().profile;
-        let bundle = CodegenBundle {
-            profile_toml: toml::to_string(&profile).unwrap(),
-            code_files: BTreeMap::new(),
-            lib_overrides: BTreeMap::new(),
-        };
-        let mkui_path = dir.path().join("legacy.mkui");
-        save_mkui_archive_with_codegen(&mkui_path, &doc, None, Some(&bundle)).unwrap();
-        let gen_dir = dir.path().join("gen");
-        run_cli(&["generate", "--mkui", mkui_path.to_str().unwrap(), "--out", gen_dir.to_str().unwrap()]);
-
-        let mock_inc = dir.path().join("mock_inc");
-        fs::create_dir_all(mock_inc.join("boards/drivers/include")).unwrap();
-        fs::write(mock_inc.join("FreeRTOS.h"), "void taskENTER_CRITICAL(void);\nvoid taskEXIT_CRITICAL(void);\n").unwrap();
-        fs::write(mock_inc.join("task.h"), "#include \"FreeRTOS.h\"\n").unwrap();
-        fs::write(mock_inc.join("bsp_os.h"), "#include <stdint.h>\nnamespace bsp { uint32_t GetHighresTickMilliSec(); }\n").unwrap();
-        fs::write(mock_inc.join("crc_check.h"), "#include <stdint.h>\nvoid append_crc8_check_sum(uint8_t* buf, uint32_t len);\nvoid append_crc16_check_sum(uint8_t* buf, uint32_t len);\n").unwrap();
-        fs::write(mock_inc.join("bsp_uart.h"), "#include <stdint.h>\nstruct MockUart { int32_t Write(const uint8_t* buf, uint32_t len); }; extern MockUart* g_referee_uart;\n").unwrap();
-        fs::write(mock_inc.join("boards/drivers/include/protocol.h"), "#include <stdint.h>\nstruct MockLegRef { bool IsOnline(); struct { uint16_t robot_id; } game_robot_status; }; extern MockLegRef* g_referee;\n").unwrap();
-
-        let stub_cpp = dir.path().join("stub.cpp");
-        fs::write(
-            &stub_cpp,
-            r#"
-#include "bsp_uart.h"
-#include "boards/drivers/include/protocol.h"
-#include "bsp_os.h"
-extern "C" {
-void taskENTER_CRITICAL(void) {}
-void taskEXIT_CRITICAL(void) {}
-void append_crc8_check_sum(uint8_t* buf, uint32_t len) { if (len >= 5) buf[4] = 0xAA; }
-void append_crc16_check_sum(uint8_t* buf, uint32_t len) { if (len >= 2) { buf[len-2] = 0x55; buf[len-1] = 0x66; } }
-}
-int32_t MockUart::Write(const uint8_t* buf, uint32_t len) {
-    if (len < 9 || buf[0] != 0xA5 || buf[4] != 0xAA) return 0;
-    return static_cast<int32_t>(len);
-}
-static MockUart s_u; MockUart* g_referee_uart = &s_u;
-bool MockLegRef::IsOnline() { return true; }
-static MockLegRef s_r{{3}}; MockLegRef* g_referee = &s_r;
-namespace bsp { uint32_t GetHighresTickMilliSec() { return 200; } }
-"#,
-        )
-        .unwrap();
-        let harness_c = dir.path().join("h.c");
-        fs::write(&harness_c, "#include <assert.h>\n#include \"mk_hud.h\"\nint main(void){ assert(mk_hud_init()==1); assert(mk_hud_poll_auto()==MK_HUD_POLL_SENT); return 0; }\n").unwrap();
-        let harness_cpp = dir.path().join("h.cpp");
-        fs::write(&harness_cpp, "#include <cassert>\n#include \"mk_hud.h\"\nint main(){ assert(mk_hud_init()==1); return 0; }\n").unwrap();
-
-        compile_and_run_c_and_cpp(&gen_dir, &mock_inc, &harness_c, &harness_cpp, &[], &[&stub_cpp]);
+        println!("{line}");
     }
+    verify_arm_outputs(&source, &build);
 }
