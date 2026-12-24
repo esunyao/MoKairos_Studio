@@ -20,7 +20,8 @@ mokairos_add_ui(hud
 )
 ```
 
-- `mokairos_add_ui` 注册 `INTERFACE` 静态接口库 `<name>` 并自动将其以 `PRIVATE` 链接至 `TARGET`，自动继承整车目标的交叉编译参数（如 `-mcpu=cortex-m4 -mthumb -mfloat-abi=hard`）与驱动头文件路径。
+- `mokairos_add_ui` 注册 `INTERFACE` 接口目标 `<name>` 并以 `PRIVATE` 挂到 `TARGET`。从 CLI `list-outputs` 取源文件，继承固件目标的编译参数和驱动头文件路径；公开 `include/` 和手写 `code/` 是包含目录。配置和生成须使用相同的 `PROFILE`、`BASE_LIB` 与 `FRAMES`，CLI 探针必须支持配置版本 2。
+- 导出模块后还要把接入片段复制到固件 CMakeLists，替换 `<YOUR_FIRMWARE_TARGET>`。映射模式的 `libraries` 只列尚未链接的既有目标，片段先检查 `TARGET` 再 `target_link_libraries(<name> INTERFACE ...)`。这不会查找或下载库；修改依赖后重新导出片段。见[接入详解](integration.md)。
 - 对外传入的 `CUSTOM_DIR` 下手写 `.c/.cpp` 会先规范化路径与 `TARGET` 既有 `SOURCES` 去重后再挂载，且 `scaffold` 命令只在文件不存在时写入。
 
 ## CLI 解析、SHA256 校验与离线缓存回退

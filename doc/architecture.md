@@ -30,7 +30,8 @@ MoKairos_Studio/
 │   ├── architecture.md                     # 本文件：架构分层与目录树
 │   ├── protocol.md                         # 2027 串口 UI 协议与视觉隔离规范
 │   ├── mkui-format.md                      # .mkui (ZIP + MessagePack) 归档规范
-│   ├── codegen.md                          # 通用代码生成引擎、presets 与双向同步
+│   ├── codegen.md                          # 代码生成快速上手
+│   ├── integration.md                      # 整车接入、命名、传参与钩子
 │   ├── cmake.md                            # MoKairosUI.cmake 工具链与离线缓存规范
 │   ├── development.md                      # 开发命令、公共复用组件与编码约定
 │   └── governance.md                       # 文档递推与审计规范
@@ -38,7 +39,7 @@ MoKairos_Studio/
 ├── crates/mokairos-codegen/                # 【L2 共享代码生成核心库 + CLI (mokairos-ui)】
 │   ├── AGENTS.md                           # 引擎模块导航
 │   ├── doc/                                # 引擎总览文档
-│   ├── profiles/                           # 3 套官方 TOML 预设（generic-c / uicrm-new / uicrm-legacy）
+│   ├── profiles/                           # 公开 API 与映射已有库（generic-c / generic-mapping）
 │   ├── templates/                          # MiniJinja 基底模板 (official/*.j2) 与 CMake 模块模板
 │   └── src/                                # model / archive / protocol / profile / codefile / flow / generate / cli
 ├── src/                                    # 【L2 前端模块】
@@ -49,7 +50,7 @@ MoKairos_Studio/
 │   ├── domain/                             # 纯 TS 领域引擎（protocol / codegen / adapters，Vitest 覆盖）
 │   ├── stores/                             # Zustand 7 个状态切片（含 useCodegenStore）
 │   ├── services/                           # Tauri IPC、.mkui 读写、代码生成服务、未保存守卫等
-│   ├── hooks/                              # 视口、拖拽平移、快捷键、预览诊断、代码双向同步与导出编排
+│   ├── hooks/                              # 视口、拖拽平移、快捷键、预览诊断、手写签名同步与导出编排
 │   ├── components/                         # 公共复用组件（liquid-glass、toast、ContextMenu、Dialog 等）与协议控件
 │   └── features/                           # 业务视图（shell、launchpad、editor、version-control、simulator、codegen）
 └── src-tauri/                              # 【L2 Rust 桌面宿主】
