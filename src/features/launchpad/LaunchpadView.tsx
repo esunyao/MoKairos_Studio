@@ -35,7 +35,7 @@ import { useProjectStore } from "@/stores/useProjectStore";
  * 提供新建 HUD 工程、打开 .mkui、兼容导入 .rmui、兵种模板快速启动与最近工程管理
  */
 
-type LaunchpadSection = "home" | "templates" | "cmake_mock";
+type LaunchpadSection = "home" | "templates" | "integration";
 
 const ROLE_FILTERS: ReadonlyArray<{ id: "all" | RobotRole2027; label: string }> = [
   { id: "all", label: "全部" },
@@ -97,7 +97,7 @@ export function LaunchpadView() {
             {[
               { id: "home" as const, label: "工作空间首页", icon: Home },
               { id: "templates" as const, label: "2027 兵种模板", icon: LayoutTemplate },
-              { id: "cmake_mock" as const, label: "CMake 工具集概览", icon: Cpu },
+              { id: "integration" as const, label: "CMake 工具集概览", icon: Cpu },
             ].map((item) => {
               const Icon = item.icon;
               const active = section === item.id;
@@ -150,16 +150,16 @@ export function LaunchpadView() {
           </nav>
         </div>
 
-        {/* 底部整车固件关联占位提示卡 */}
+        {/* 整车工程交付入口 */}
         <div className="rounded-[var(--mk-radius-md)] border border-[var(--mk-border-subtle)] bg-[var(--mk-bg-surface)] p-3 text-xs">
           <div className="flex items-center justify-between">
             <span className="font-semibold text-[var(--mk-text-primary)]">
-              UICRM-Embedded 对接
+              整车工程接入
             </span>
-            <Badge tone="warn">模拟阶段</Badge>
+            <Badge>CMake</Badge>
           </div>
           <p className="mt-1.5 text-[11px] leading-relaxed text-[var(--mk-text-secondary)]">
-            当前聚焦完成编辑、`.mkui`（ZIP + MessagePack）打包、导出与版本控制；CMake 自动加载处于模拟预览阶段。
+            在「代码生成」中选择公开 API 或映射已有库，保存 .mkui 后接入固件构建，也可直接导出源码。
           </p>
         </div>
       </aside>
@@ -173,7 +173,7 @@ export function LaunchpadView() {
               <h1 className="text-xl font-semibold text-[var(--mk-text-primary)]">
                 {section === "home" && "工作空间首页"}
                 {section === "templates" && "2027 兵种预设模板"}
-                {section === "cmake_mock" && "CMake 工具集接入规划（模拟说明）"}
+                {section === "integration" && "整车工程与 CMake 接入"}
               </h1>
               <p className="mt-0.5 text-xs text-[var(--mk-text-secondary)]">
                 1920×1080 裁判系统标准画布 · 8 类基本图元 · 9 色协议隔离 · .mkui 压缩包归档
@@ -441,17 +441,16 @@ export function LaunchpadView() {
             </div>
           )}
 
-          {section === "cmake_mock" && (
+          {section === "integration" && (
             <div className="rounded-[var(--mk-radius-lg)] border border-[var(--mk-border-subtle)] bg-[var(--mk-bg-panel)] p-5 text-xs leading-relaxed text-[var(--mk-text-secondary)]">
               <div className="mb-3 flex items-center gap-2">
-                <Badge tone="warn">模拟预览阶段</Badge>
+                <Badge tone="accent">代码生成</Badge>
                 <span className="font-semibold text-[var(--mk-text-primary)]">
-                  配套 CMake 自动解包 `.mkui` 与 `UICRM-Embedded` 变量映射路线
+                  让整车工程在构建时读取 .mkui
                 </span>
               </div>
-              <p>
-                MoKairos Studio 产出的 `.mkui` 文件本质为标准 ZIP 压缩包，内置明文 `manifest.json` 与紧凑的 `design.msgpack`。后续将由配套 CMake 模块在构建期自动读取 `.mkui` 并生成 `ui/&lt;project&gt;.h`，固件端仅需传入 `bsp::UART` 初始化并通过 `varKey` 映射更新 UI 数值。
-              </p>
+              <p>公开 API 由业务向 UI 传参；映射已有库由 UI 按节拍读取宿主对象。已有协议库负责封帧时选载荷，只有串口写入接口时选整帧。</p>
+              <p className="mt-2">在桌面端检查生成的公开头和源码，保存工程，再将导出的 CMake 模块和接入片段交给固件维护者。最终以目标工程编译结果为准。</p>
               <div className="mt-4">
                 <Button
                   variant="primary"
@@ -465,7 +464,7 @@ export function LaunchpadView() {
                     })
                   }
                 >
-                  前往导出模拟页体验 →
+                  新建步兵工程并配置代码生成
                 </Button>
               </div>
             </div>
