@@ -1,13 +1,15 @@
-//! 节点图拓扑校验、类型推导与 C11 表达式编译（兼容 Mapping sync 与 API 扇出入口）
+//! 业务图只连接参数。先解析每个节点的实际签名并检查整张图，再按拓扑序生成 C11。
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt::Write;
 
 use crate::codefile::CodeFunctionInfo;
 use crate::error::Diagnostic;
-use crate::model::MkuiDocument;
+use crate::model::{MkuiDocument, MkuiGraphic};
 use crate::profile::{
-    CodegenMode, CodegenProfile, FlowGraph, FlowNode, FlowValueType, is_valid_c_ident,
-    resolve_graphic_target, validate_field_for_graphic,
+    CodegenMode, CodegenProfile, FlowGraph, FlowNode, FlowValueType, SymbolDecl, SymbolLang,
+    encode_literal, is_reserved_api_name, is_valid_c_ident, validate_field_for_graphic,
 };
 
 #[derive(Debug, Clone)]
@@ -19,86 +21,32 @@ pub struct CompiledApiFlowFn {
     pub body_lines: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CompiledFlows {
     pub mapping_sync_lines: Vec<String>,
     pub api_functions: Vec<CompiledApiFlowFn>,
-    pub static_decls: Vec<String>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
-fn sanitize_c_ident(raw: &str) -> String {
-    let mut out = String::new();
-    for ch in raw.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '_' {
-            out.push(ch);
-        } else {
-            out.push('_');
-        }
-    }
-    if out.is_empty() {
-        "node".to_string()
-    } else {
-        out
-    }
-}
-
-fn split_port(endpoint: &str) -> (&str, &str) {
-    match endpoint.split_once('.') {
-        Some((node, port)) => (node, port),
-        None => (endpoint, "out"),
-    }
-}
-
-fn field_expected_type(field: &str, graphic: &crate::model::MkuiGraphic) -> FlowValueType {
+pub fn field_expected_type(field: &str, graphic: &MkuiGraphic) -> FlowValueType {
     match field {
         "color" => FlowValueType::Color,
         "visible" => FlowValueType::Bool,
         "percent" => FlowValueType::Float,
         "text" => FlowValueType::Text,
-        "value" => match graphic {
-            crate::model::MkuiGraphic::Float { .. } => FlowValueType::Float,
-            _ => FlowValueType::Int32,
-        },
+        "value" if matches!(graphic, MkuiGraphic::Float { .. }) => FlowValueType::Float,
         _ => FlowValueType::Int32,
     }
 }
 
 fn parse_value_type_str(s: &str) -> Option<FlowValueType> {
     match s {
-        "int32" | "int" => Some(FlowValueType::Int32),
+        "int32" => Some(FlowValueType::Int32),
         "float" => Some(FlowValueType::Float),
         "bool" => Some(FlowValueType::Bool),
         "color" => Some(FlowValueType::Color),
         "text" => Some(FlowValueType::Text),
         _ => None,
-    }
-}
-
-fn color_enum_literal(prefix_upper: &str, name: &str) -> String {
-    let suffix = match name.to_ascii_lowercase().as_str() {
-        "main" | "team" | "0" => "TEAM",
-        "yellow" | "1" => "YELLOW",
-        "green" | "2" => "GREEN",
-        "orange" | "3" => "ORANGE",
-        "purple" | "4" => "PURPLE",
-        "pink" | "5" => "PINK",
-        "cyan" | "6" => "CYAN",
-        "black" | "7" => "BLACK",
-        _ => "WHITE",
-    };
-    format!("{prefix_upper}_COLOR_{suffix}")
-}
-
-fn is_type_compatible(actual: FlowValueType, expected: FlowValueType) -> bool {
-    actual == expected || (actual == FlowValueType::Int32 && expected == FlowValueType::Float)
-}
-
-fn cast_if_needed(expr: &str, actual: FlowValueType, expected: FlowValueType) -> String {
-    if actual == FlowValueType::Int32 && expected == FlowValueType::Float {
-        format!("((float)({expr}))")
-    } else {
-        expr.to_string()
     }
 }
 
@@ -118,1074 +66,1181 @@ fn make_flow_diag(
     d
 }
 
-/// 校验并编译全部 `[flows.*]`
+type Port<'a> = (&'a str, FlowValueType);
+type NodeError = (&'static str, String);
+
+enum Operation<'a> {
+    Entry {
+        name: &'a str,
+        group: &'a str,
+        args: Vec<Port<'a>>,
+    },
+    Value {
+        ty: FlowValueType,
+        expr: Cow<'a, str>,
+    },
+    Call {
+        callee: &'a str,
+        args: Vec<Port<'a>>,
+        result: FlowValueType,
+    },
+    Sink {
+        graphic: &'a MkuiGraphic,
+        field: &'a str,
+        id: &'a str,
+        input: Port<'a>,
+    },
+}
+
+impl<'a> Operation<'a> {
+    fn inputs(&self) -> &[Port<'a>] {
+        match self {
+            Self::Call { args, .. } => args,
+            Self::Sink { input, .. } => std::slice::from_ref(input),
+            _ => &[],
+        }
+    }
+
+    fn output(&self, port: &str) -> Option<FlowValueType> {
+        match self {
+            Self::Entry { args, .. } => args.iter().find(|(n, _)| *n == port).map(|p| p.1),
+            Self::Call { result, .. } if port == "out" => Some(*result),
+            Self::Value { ty, .. } if port == "out" => Some(*ty),
+            _ => None,
+        }
+    }
+}
+
+fn validate_args(args: &[Port<'_>]) -> Result<(), NodeError> {
+    let mut names = HashSet::new();
+    for &(name, _) in args {
+        if !is_valid_c_ident(name) || !names.insert(name) {
+            return Err((
+                "PROFILE_NAME_CONFLICT",
+                format!("参数名 `{name}` 非法或重复"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn arg_type(name: &str, ty: &str) -> Result<FlowValueType, NodeError> {
+    parse_value_type_str(ty).ok_or_else(|| {
+        (
+            "FLOW_TYPE_MISMATCH",
+            format!("参数 `{name}` 的端口类型 `{ty}` 不受支持"),
+        )
+    })
+}
+
+fn generated_suffix<'a>(name: &'a str, prefix: &str) -> Option<&'a str> {
+    name.strip_prefix(prefix)?.strip_prefix('_')
+}
+
+struct Catalog<'a> {
+    profile: &'a CodegenProfile,
+    functions: HashMap<(&'a str, &'a str), &'a CodeFunctionInfo>,
+    symbols: HashMap<&'a str, &'a SymbolDecl>,
+    getters: &'a HashMap<String, (FlowValueType, String)>,
+    graphics: HashMap<(&'a str, &'a str), Option<&'a MkuiGraphic>>,
+    enums: &'a HashMap<String, String>,
+}
+
+impl<'a> Catalog<'a> {
+    fn resolve(&self, node: &'a FlowNode) -> Result<Operation<'a>, NodeError> {
+        let prefix = &self.profile.prefix;
+        let reference = node.node_ref.as_deref().unwrap_or_default();
+        let param = |key: &str| node.params[key].as_str().unwrap_or_default();
+        match node.kind.as_str() {
+            "api_entry" => {
+                if self.profile.mode != CodegenMode::Api {
+                    return Err((
+                        "FLOW_MAPPING_FORBIDS_API_ENTRY",
+                        "映射已有库不能使用公开入口".into(),
+                    ));
+                }
+                let name = param("name");
+                let raw_args = node.params["args"].as_array().ok_or_else(|| {
+                    (
+                        "PROFILE_NAME_CONFLICT",
+                        format!("入口 `{name}` 缺少参数列表 args"),
+                    )
+                })?;
+                let mut args = Vec::with_capacity(raw_args.len());
+                for (i, arg) in raw_args.iter().enumerate() {
+                    let n = arg["name"].as_str().unwrap_or_default();
+                    if !is_valid_c_ident(n)
+                        || generated_suffix(n, prefix).is_some_and(is_reserved_api_name)
+                        || n == "int32_t"
+                    {
+                        return Err((
+                            "PROFILE_NAME_CONFLICT",
+                            format!(
+                                "入口 `{name}` 第 {} 个参数名 `{n}` 非法或与生成名称冲突",
+                                i + 1
+                            ),
+                        ));
+                    }
+                    args.push((n, arg_type(n, arg["type"].as_str().unwrap_or_default())?));
+                }
+                validate_args(&args)?;
+                Ok(Operation::Entry {
+                    name,
+                    group: param("group"),
+                    args,
+                })
+            }
+            "symbol_source" | "external_fn" => {
+                if self.profile.mode != CodegenMode::Mapping {
+                    return Err((
+                        "FLOW_API_FORBIDS_SYMBOL_SOURCE",
+                        "公开 API 不能读取宿主符号或调用已有库".into(),
+                    ));
+                }
+                let unknown = || {
+                    (
+                        "FLOW_UNKNOWN_SYMBOL",
+                        format!("符号 `{reference}` 不存在或与节点的值/函数种类不符"),
+                    )
+                };
+                let id = reference.strip_prefix("symbol:").ok_or_else(unknown)?;
+                let symbol = self.symbols.get(id).ok_or_else(unknown)?;
+                let (ty, expr) = self.getters.get(id).ok_or_else(unknown)?;
+                if *ty != symbol.value_type || expr.trim().is_empty() {
+                    return Err(unknown());
+                }
+                match (&symbol.target_ref.call, node.kind.as_str()) {
+                    (None, "symbol_source") => Ok(Operation::Value {
+                        ty: *ty,
+                        expr: Cow::Borrowed(expr),
+                    }),
+                    (Some(call), "external_fn") => {
+                        let mut args = Vec::with_capacity(call.args.len());
+                        for arg in &call.args {
+                            args.push((arg.name.as_str(), arg_type(&arg.name, &arg.arg_type)?));
+                        }
+                        validate_args(&args)?;
+                        Ok(Operation::Call {
+                            callee: expr,
+                            args,
+                            result: *ty,
+                        })
+                    }
+                    _ => Err(unknown()),
+                }
+            }
+            "code_fn" => {
+                let path = param("file");
+                let info = self.functions.get(&(path, reference)).ok_or_else(|| {
+                    (
+                        "FLOW_UNKNOWN_CODE_FN",
+                        format!("找不到 `{path}` 中的函数 `{reference}`，请重新选择"),
+                    )
+                })?;
+                let unsupported = || {
+                    (
+                        "FLOW_UNWIREABLE_CODE_FN",
+                        format!(
+                            "`{path}` 中的 `{reference}` 不可连线：{}",
+                            info.unsupported_reason.as_deref().unwrap_or("签名不兼容")
+                        ),
+                    )
+                };
+                if !info.wireable {
+                    return Err(unsupported());
+                }
+                let result = info.port_return.ok_or_else(unsupported)?;
+                let mut args = Vec::with_capacity(info.params.len());
+                for p in &info.params {
+                    args.push((p.name.as_str(), p.port_type.ok_or_else(unsupported)?));
+                }
+                validate_args(&args)?;
+                Ok(Operation::Call {
+                    callee: reference,
+                    args,
+                    result,
+                })
+            }
+            "const" => {
+                let typ = param("type");
+                let ty = arg_type("value", typ)?;
+                let value = &node.params["value"];
+                let invalid = || {
+                    (
+                        "FLOW_INVALID_CONST",
+                        format!("常量 value 不是有效的 `{typ}` 值"),
+                    )
+                };
+                let raw = match value {
+                    serde_json::Value::String(s) => Cow::Borrowed(s.as_str()),
+                    serde_json::Value::Bool(_) | serde_json::Value::Number(_)
+                        if ty != FlowValueType::Text =>
+                    {
+                        Cow::Owned(value.to_string())
+                    }
+                    _ => return Err(invalid()),
+                };
+                let expr = encode_literal(typ, &raw, prefix, SymbolLang::C).ok_or_else(invalid)?;
+                Ok(Operation::Value {
+                    ty,
+                    expr: Cow::Owned(expr),
+                })
+            }
+            "session_state" => {
+                let (ty, expr) = match reference {
+                    "robot_id" => (
+                        FlowValueType::Int32,
+                        format!("(int32_t){prefix}_robot_id()"),
+                    ),
+                    "is_ready" => (FlowValueType::Bool, format!("{prefix}_is_ready()")),
+                    _ => {
+                        return Err(("FLOW_UNKNOWN_SYMBOL", format!("未知会话状态 `{reference}`")));
+                    }
+                };
+                Ok(Operation::Value {
+                    ty,
+                    expr: Cow::Owned(expr),
+                })
+            }
+            "graphic_sink" => {
+                let (frame, graphic_id, field) =
+                    (param("frameId"), param("graphicId"), param("field"));
+                let missing = || {
+                    (
+                        "FLOW_UNKNOWN_SINK_TARGET",
+                        format!(
+                            "目标 `{frame}/{graphic_id}.{field}` 不存在、不唯一或未选入导出画面"
+                        ),
+                    )
+                };
+                if frame.is_empty() || graphic_id.is_empty() {
+                    return Err(missing());
+                }
+                let graphic = self
+                    .graphics
+                    .get(&(frame, graphic_id))
+                    .copied()
+                    .flatten()
+                    .ok_or_else(missing)?;
+                let id = self
+                    .enums
+                    .get(&format!("{frame}:{graphic_id}"))
+                    .ok_or_else(missing)?;
+                if !validate_field_for_graphic(graphic, field) {
+                    return Err((
+                        "FLOW_INVALID_SINK_FIELD",
+                        format!("图元 `{graphic_id}` 不支持字段 `{field}`"),
+                    ));
+                }
+                let input = ("in", field_expected_type(field, graphic));
+                Ok(Operation::Sink {
+                    graphic,
+                    field,
+                    id,
+                    input,
+                })
+            }
+            kind => Err(("FLOW_UNKNOWN_NODE_KIND", format!("未知节点类型 `{kind}`"))),
+        }
+    }
+}
+
+/// 文件名和函数名共同确定代码节点。即使从未接线，所有外链定义也会一起参与链接。
 pub fn compile_flows(
     profile: &CodegenProfile,
     doc: &MkuiDocument,
-    code_functions: &[CodeFunctionInfo],
+    code_functions: &BTreeMap<String, Vec<CodeFunctionInfo>>,
     graphic_enum_map: &HashMap<String, String>,
     symbol_getter_map: &HashMap<String, (FlowValueType, String)>,
 ) -> CompiledFlows {
-    let mut mapping_sync_lines = Vec::new();
-    let mut api_functions = Vec::new();
-    let mut static_decls = Vec::new();
-    let mut diagnostics = Vec::new();
-
-    let fn_map: HashMap<&str, &CodeFunctionInfo> = code_functions
-        .iter()
-        .map(|f| (f.name.as_str(), f))
-        .collect();
-
-    let prefix = &profile.prefix;
-    let prefix_upper = prefix.to_ascii_uppercase();
-
+    let mut out = CompiledFlows::default();
+    let mut api_names: HashSet<_> = profile.api.iter().map(|a| a.name.as_str()).collect();
+    for (flow, graph) in &profile.flows {
+        for node in graph.nodes.iter().filter(|n| n.kind == "api_entry") {
+            let name = node.params["name"].as_str().unwrap_or_default();
+            if !is_valid_c_ident(name) || is_reserved_api_name(name) || !api_names.insert(name) {
+                out.diagnostics.push(make_flow_diag(
+                    flow,
+                    Some(&node.id),
+                    "PROFILE_NAME_CONFLICT",
+                    format!("公开入口 `{name}` 名称非法、重复或与生成名称冲突"),
+                ));
+            }
+        }
+    }
+    let mut functions = HashMap::new();
+    let mut definitions = HashMap::new();
+    for (path, file) in code_functions {
+        for info in file {
+            let name = info.name.as_str();
+            let conflict = if let Some(other) = definitions.insert(name, path) {
+                Some(format!("外链函数 `{name}` 重复定义，另一处在 `{other}`"))
+            } else if !is_valid_c_ident(name)
+                || generated_suffix(name, &profile.prefix)
+                    .is_some_and(|n| is_reserved_api_name(n) || api_names.contains(n))
+            {
+                Some(format!("外链函数 `{name}` 名称非法或与生成名称冲突"))
+            } else {
+                None
+            };
+            if let Some(message) = conflict {
+                let mut d = Diagnostic::error(
+                    "PROFILE_NAME_CONFLICT",
+                    format!("code/{path}:{}", info.start_line),
+                    message,
+                );
+                d.file = Some(path.clone());
+                d.line = Some(info.start_line);
+                out.diagnostics.push(d);
+            }
+            functions.insert((path.as_str(), name), info);
+        }
+    }
+    if profile.flows.is_empty() {
+        return out;
+    }
+    let mut graphics = HashMap::new();
+    for frame in &doc.frames {
+        if !profile.frames.is_empty()
+            && !profile.frames.contains(&frame.id)
+            && !profile.frames.contains(&frame.name)
+        {
+            continue;
+        }
+        for graphic in &frame.graphics {
+            graphics
+                .entry((frame.id.as_str(), graphic.id()))
+                .and_modify(|g| *g = None)
+                .or_insert(Some(graphic));
+        }
+    }
+    let catalog = Catalog {
+        profile,
+        functions,
+        symbols: profile.symbols.iter().map(|s| (s.id.as_str(), s)).collect(),
+        getters: symbol_getter_map,
+        graphics,
+        enums: graphic_enum_map,
+    };
     for (flow_id, graph) in &profile.flows {
-        compile_single_flow(
-            flow_id,
-            graph,
-            profile,
-            doc,
-            &fn_map,
-            graphic_enum_map,
-            symbol_getter_map,
-            &prefix_upper,
-            &mut mapping_sync_lines,
-            &mut api_functions,
-            &mut static_decls,
-            &mut diagnostics,
-        );
+        compile_single_flow(flow_id, graph, &catalog, &mut out);
     }
-
-    CompiledFlows {
-        mapping_sync_lines,
-        api_functions,
-        static_decls,
-        diagnostics,
+    if !out.diagnostics.is_empty() {
+        out.api_functions.clear();
+        out.mapping_sync_lines.clear();
     }
+    out
 }
 
-#[allow(clippy::too_many_arguments)]
-fn compile_single_flow(
-    flow_id: &str,
-    graph: &FlowGraph,
-    profile: &CodegenProfile,
-    doc: &MkuiDocument,
-    fn_map: &HashMap<&str, &CodeFunctionInfo>,
-    graphic_enum_map: &HashMap<String, String>,
-    symbol_getter_map: &HashMap<String, (FlowValueType, String)>,
-    prefix_upper: &str,
-    mapping_sync_lines: &mut Vec<String>,
-    api_functions: &mut Vec<CompiledApiFlowFn>,
-    static_decls: &mut Vec<String>,
+fn endpoint<'a>(
+    value: &'a str,
+    ids: &HashMap<&str, usize>,
+    flow: &str,
     diagnostics: &mut Vec<Diagnostic>,
-) {
-    let prefix = &profile.prefix;
-    let node_map: HashMap<&str, &FlowNode> =
-        graph.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
-    let mut in_deg: HashMap<&str, usize> =
-        graph.nodes.iter().map(|n| (n.id.as_str(), 0usize)).collect();
-    let mut adj: HashMap<&str, Vec<&str>> =
-        graph.nodes.iter().map(|n| (n.id.as_str(), Vec::new())).collect();
-
-    // (to_node, to_port) -> (from_node, from_port)
-    let mut incoming: HashMap<(&str, &str), (&str, &str)> = HashMap::new();
-    let mut sink_in_count: HashMap<&str, usize> = HashMap::new();
-
-    for edge in &graph.edges {
-        let (from_n, from_p) = split_port(&edge.from);
-        let (to_n, to_p) = split_port(&edge.to);
-        if !node_map.contains_key(from_n) {
-            diagnostics.push(make_flow_diag(
-                flow_id,
-                None,
-                "FLOW_MISSING_NODE",
-                format!("连线起点节点 `{from_n}` 不存在"),
-            ));
-            continue;
-        }
-        if !node_map.contains_key(to_n) {
-            diagnostics.push(make_flow_diag(
-                flow_id,
-                None,
-                "FLOW_MISSING_NODE",
-                format!("连线终点节点 `{to_n}` 不存在"),
-            ));
-            continue;
-        }
-        if let Some(target_node) = node_map.get(to_n)
-            && target_node.kind == "graphic_sink"
-        {
-            let cnt = sink_in_count.entry(to_n).or_insert(0);
-            *cnt += 1;
-            if *cnt > 1 {
-                diagnostics.push(make_flow_diag(
-                    flow_id,
-                    Some(to_n),
-                    "FLOW_SINK_MULTI_IN",
-                    "图元汇节点只能有一条入边",
-                ));
-            }
-        }
-        if incoming.insert((to_n, to_p), (from_n, from_p)).is_some() {
-            diagnostics.push(make_flow_diag(
-                flow_id,
-                Some(to_n),
-                "FLOW_PORT_MULTI_IN",
-                format!("输入端口 `{to_p}` 只能连接一条边"),
-            ));
-        }
-        adj.get_mut(from_n).unwrap().push(to_n);
-        *in_deg.get_mut(to_n).unwrap() += 1;
-    }
-
-    // Kahn 拓扑排序检测环
-    let mut q: VecDeque<&str> = in_deg
-        .iter()
-        .filter(|(_, d)| **d == 0)
-        .map(|(id, _)| *id)
-        .collect();
-    let mut topo: Vec<&str> = Vec::with_capacity(graph.nodes.len());
-    while let Some(u) = q.pop_front() {
-        topo.push(u);
-        for &v in &adj[u] {
-            let d = in_deg.get_mut(v).unwrap();
-            *d -= 1;
-            if *d == 0 {
-                q.push_back(v);
-            }
-        }
-    }
-
-    if topo.len() != graph.nodes.len() {
+) -> Option<(usize, &'a str)> {
+    let (id, port) = value.split_once('.').unwrap_or((value, ""));
+    let Some(&index) = ids.get(id) else {
         diagnostics.push(make_flow_diag(
-            flow_id,
-            None,
-            "FLOW_CYCLE_DETECTED",
-            "节点图中存在环路（必须为有向无环图 DAG）",
+            flow,
+            Some(id),
+            "FLOW_MISSING_NODE",
+            format!("端点 `{value}` 的节点不存在"),
         ));
-        return;
-    }
-
-    // 记录每个 (node_id, out_port) 的 (C 表达式, 类型)
-    let mut port_outputs: HashMap<(&str, String), (String, FlowValueType)> = HashMap::new();
-    let mut node_lines: HashMap<&str, Vec<String>> = HashMap::new();
-    let mut api_entries: Vec<&FlowNode> = Vec::new();
-    let mut has_error = false;
-
-    for &nid in &topo {
-        let node = node_map[nid];
-        let var_name = format!("n_{}_{}", sanitize_c_ident(flow_id), sanitize_c_ident(nid));
-        let mut stmts = Vec::new();
-
-        match node.kind.as_str() {
-            "symbol_source" => {
-                if profile.mode == CodegenMode::Api {
-                    diagnostics.push(make_flow_diag(
-                        flow_id,
-                        Some(nid),
-                        "FLOW_API_FORBIDS_SYMBOL_SOURCE",
-                        "api 模式下不应使用 symbol_source，请改用 api_entry 公开接口入口节点",
-                    ));
-                    has_error = true;
-                    continue;
-                }
-                let sym_id = node
-                    .node_ref
-                    .as_deref()
-                    .unwrap_or("")
-                    .trim_start_matches("symbol:");
-                if let Some((vtype, getter)) = symbol_getter_map.get(sym_id) {
-                    let c_t = vtype.c_type(prefix);
-                    stmts.push(format!("const {c_t} {var_name} = {getter};"));
-                    port_outputs.insert((nid, "out".to_string()), (var_name.clone(), *vtype));
-                } else {
-                    diagnostics.push(make_flow_diag(
-                        flow_id,
-                        Some(nid),
-                        "FLOW_UNKNOWN_SYMBOL",
-                        format!("找不到用户符号 `{sym_id}`，请先在向导「符号目录」声明"),
-                    ));
-                    has_error = true;
-                }
-            }
-            "api_entry" => {
-                api_entries.push(node);
-                let args = node
-                    .params
-                    .get("args")
-                    .and_then(|v| v.as_array())
-                    .cloned()
-                    .unwrap_or_default();
-                for (idx, arg) in args.iter().enumerate() {
-                    let arg_name = arg
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("val");
-                    let arg_type = arg
-                        .get("type")
-                        .and_then(|v| v.as_str())
-                        .and_then(parse_value_type_str)
-                        .unwrap_or(FlowValueType::Float);
-                    if !is_valid_c_ident(arg_name) {
-                        diagnostics.push(make_flow_diag(
-                            flow_id,
-                            Some(nid),
-                            "FLOW_INVALID_API_ARG",
-                            format!("API 参数名 `{arg_name}` 不是合法 C 标识符"),
-                        ));
-                        has_error = true;
-                    }
-                    port_outputs.insert((nid, format!("arg{idx}")), (arg_name.to_string(), arg_type));
-                    if idx == 0 {
-                        port_outputs.insert((nid, "out".to_string()), (arg_name.to_string(), arg_type));
-                    }
-                }
-            }
-            "const" => {
-                let vtype = node
-                    .params
-                    .get("type")
-                    .and_then(|v| v.as_str())
-                    .and_then(parse_value_type_str)
-                    .unwrap_or(FlowValueType::Float);
-                let val = &node.params["value"];
-                let literal = match vtype {
-                    FlowValueType::Int32 => format!("((int32_t)({}))", val.as_i64().unwrap_or(0)),
-                    FlowValueType::Float => format!("{:.6}f", val.as_f64().unwrap_or(0.0)),
-                    FlowValueType::Bool => {
-                        if val.as_bool().unwrap_or(false) {
-                            "1".to_string()
-                        } else {
-                            "0".to_string()
-                        }
-                    }
-                    FlowValueType::Color => {
-                        color_enum_literal(prefix_upper, val.as_str().unwrap_or("white"))
-                    }
-                    FlowValueType::Text => {
-                        let esc = val
-                            .as_str()
-                            .unwrap_or("")
-                            .replace('\\', "\\\\")
-                            .replace('"', "\\\"");
-                        format!("\"{esc}\"")
-                    }
-                };
-                let c_t = vtype.c_type(prefix);
-                stmts.push(format!("const {c_t} {var_name} = {literal};"));
-                port_outputs.insert((nid, "out".to_string()), (var_name.clone(), vtype));
-            }
-            "session_state" => {
-                let kind = node.node_ref.as_deref().unwrap_or("is_ready");
-                match kind {
-                    "robot_id" => {
-                        stmts.push(format!(
-                            "const int32_t {var_name} = (int32_t){prefix}_robot_id();"
-                        ));
-                        port_outputs.insert((nid, "out".to_string()), (var_name.clone(), FlowValueType::Int32));
-                    }
-                    _ => {
-                        stmts.push(format!("const int {var_name} = {prefix}_is_ready();"));
-                        port_outputs.insert((nid, "out".to_string()), (var_name.clone(), FlowValueType::Bool));
-                    }
-                }
-            }
-            "scale_offset" => {
-                let Some((in_expr, in_t)) = get_input(&incoming, &port_outputs, nid, "in") else {
-                    diagnostics.push(make_flow_diag(
-                        flow_id,
-                        Some(nid),
-                        "FLOW_MISSING_INPUT",
-                        "缩放偏移节点缺少 `in` 输入",
-                    ));
-                    has_error = true;
-                    continue;
-                };
-                if !is_type_compatible(in_t, FlowValueType::Float) {
-                    diagnostics.push(make_flow_diag(
-                        flow_id,
-                        Some(nid),
-                        "FLOW_TYPE_MISMATCH",
-                        "缩放偏移节点期望数值输入（int32 或 float）",
-                    ));
-                    has_error = true;
-                    continue;
-                }
-                let k = node.params.get("k").and_then(|v| v.as_f64()).unwrap_or(1.0);
-                let b = node.params.get("b").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                let expr = cast_if_needed(&in_expr, in_t, FlowValueType::Float);
-                stmts.push(format!(
-                    "const float {var_name} = ({expr} * {k:.6}f) + ({b:.6}f);"
-                ));
-                port_outputs.insert((nid, "out".to_string()), (var_name.clone(), FlowValueType::Float));
-            }
-            "clamp" => {
-                let Some((in_expr, in_t)) = get_input(&incoming, &port_outputs, nid, "in") else {
-                    diagnostics.push(make_flow_diag(
-                        flow_id,
-                        Some(nid),
-                        "FLOW_MISSING_INPUT",
-                        "限幅节点缺少 `in` 输入",
-                    ));
-                    has_error = true;
-                    continue;
-                };
-                let lo = node.params.get("lo").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                let hi = node.params.get("hi").and_then(|v| v.as_f64()).unwrap_or(1.0);
-                match in_t {
-                    FlowValueType::Int32 => {
-                        let lo_i = lo as i32;
-                        let hi_i = hi as i32;
-                        stmts.push(format!(
-                            "const int32_t {var_name} = ({in_expr} < {lo_i}) ? {lo_i} : (({in_expr} > {hi_i}) ? {hi_i} : {in_expr});"
-                        ));
-                        port_outputs.insert((nid, "out".to_string()), (var_name.clone(), FlowValueType::Int32));
-                    }
-                    FlowValueType::Float => {
-                        stmts.push(format!(
-                            "const float {var_name} = ({in_expr} < {lo:.6}f) ? {lo:.6}f : (({in_expr} > {hi:.6}f) ? {hi:.6}f : {in_expr});"
-                        ));
-                        port_outputs.insert((nid, "out".to_string()), (var_name.clone(), FlowValueType::Float));
-                    }
-                    _ => {
-                        diagnostics.push(make_flow_diag(
-                            flow_id,
-                            Some(nid),
-                            "FLOW_TYPE_MISMATCH",
-                            "限幅节点仅接受 int32 或 float",
-                        ));
-                        has_error = true;
-                    }
-                }
-            }
-            "remap" => {
-                let Some((in_expr, in_t)) = get_input(&incoming, &port_outputs, nid, "in") else {
-                    diagnostics.push(make_flow_diag(
-                        flow_id,
-                        Some(nid),
-                        "FLOW_MISSING_INPUT",
-                        "区间映射节点缺少 `in` 输入",
-                    ));
-                    has_error = true;
-                    continue;
-                };
-                if !is_type_compatible(in_t, FlowValueType::Float) {
-                    diagnostics.push(make_flow_diag(
-                        flow_id,
-                        Some(nid),
-                        "FLOW_TYPE_MISMATCH",
-                        "区间映射节点仅接受数值输入",
-                    ));
-                    has_error = true;
-                    continue;
-                }
-                let in_min = node.params.get("in_min").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                let in_max = node.params.get("in_max").and_then(|v| v.as_f64()).unwrap_or(1.0);
-                let out_min = node.params.get("out_min").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                let out_max = node.params.get("out_max").and_then(|v| v.as_f64()).unwrap_or(100.0);
-                let span = if (in_max - in_min).abs() < 1e-6 {
-                    1.0
-                } else {
-                    in_max - in_min
-                };
-                let ratio = (out_max - out_min) / span;
-                let expr = cast_if_needed(&in_expr, in_t, FlowValueType::Float);
-                stmts.push(format!(
-                    "const float {var_name} = ({out_min:.6}f) + (({expr} - ({in_min:.6}f)) * ({ratio:.6}f));"
-                ));
-                port_outputs.insert((nid, "out".to_string()), (var_name.clone(), FlowValueType::Float));
-            }
-            "threshold_color" => {
-                let Some((in_expr, in_t)) = get_input(&incoming, &port_outputs, nid, "in") else {
-                    diagnostics.push(make_flow_diag(
-                        flow_id,
-                        Some(nid),
-                        "FLOW_MISSING_INPUT",
-                        "阈值颜色节点缺少 `in` 输入",
-                    ));
-                    has_error = true;
-                    continue;
-                };
-                if !is_type_compatible(in_t, FlowValueType::Float) {
-                    diagnostics.push(make_flow_diag(
-                        flow_id,
-                        Some(nid),
-                        "FLOW_TYPE_MISMATCH",
-                        "阈值颜色节点仅接受数值输入（int32 或 float）",
-                    ));
-                    has_error = true;
-                    continue;
-                }
-                let val_expr = cast_if_needed(&in_expr, in_t, FlowValueType::Float);
-                let else_color = node
-                    .params
-                    .get("else")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("pink");
-                let mut expr_str = color_enum_literal(prefix_upper, else_color);
-                if let Some(steps) = node.params.get("steps").and_then(|v| v.as_array()) {
-                    for step in steps.iter().rev() {
-                        if let Some(arr) = step.as_array()
-                            && arr.len() >= 2
-                        {
-                            let th = arr[0].as_f64().unwrap_or(0.0);
-                            let col = arr[1].as_str().unwrap_or("white");
-                            let col_lit = color_enum_literal(prefix_upper, col);
-                            expr_str = format!(
-                                "((({val_expr}) >= {th:.6}f) ? {col_lit} : {expr_str})"
-                            );
-                        }
-                    }
-                }
-                stmts.push(format!(
-                    "const {prefix}_color_t {var_name} = {expr_str};"
-                ));
-                port_outputs.insert((nid, "out".to_string()), (var_name.clone(), FlowValueType::Color));
-            }
-            "round_int" => {
-                let Some((in_expr, in_t)) = get_input(&incoming, &port_outputs, nid, "in") else {
-                    diagnostics.push(make_flow_diag(
-                        flow_id,
-                        Some(nid),
-                        "FLOW_MISSING_INPUT",
-                        "取整节点缺少 `in` 输入",
-                    ));
-                    has_error = true;
-                    continue;
-                };
-                if !is_type_compatible(in_t, FlowValueType::Float) {
-                    diagnostics.push(make_flow_diag(
-                        flow_id,
-                        Some(nid),
-                        "FLOW_TYPE_MISMATCH",
-                        "取整节点仅接受 float/int32 输入",
-                    ));
-                    has_error = true;
-                    continue;
-                }
-                if in_t == FlowValueType::Int32 {
-                    stmts.push(format!("const int32_t {var_name} = {in_expr};"));
-                } else {
-                    stmts.push(format!(
-                        "const int32_t {var_name} = {prefix}__round_i32({in_expr});"
-                    ));
-                }
-                port_outputs.insert((nid, "out".to_string()), (var_name.clone(), FlowValueType::Int32));
-            }
-            "compare" => {
-                let Some((a_expr, a_t)) = get_input(&incoming, &port_outputs, nid, "a") else {
-                    diagnostics.push(make_flow_diag(
-                        flow_id,
-                        Some(nid),
-                        "FLOW_MISSING_INPUT",
-                        "比较节点缺少 `a` 输入",
-                    ));
-                    has_error = true;
-                    continue;
-                };
-                let Some((b_expr, b_t)) = get_input(&incoming, &port_outputs, nid, "b") else {
-                    diagnostics.push(make_flow_diag(
-                        flow_id,
-                        Some(nid),
-                        "FLOW_MISSING_INPUT",
-                        "比较节点缺少 `b` 输入",
-                    ));
-                    has_error = true;
-                    continue;
-                };
-                if !is_type_compatible(a_t, FlowValueType::Float)
-                    || !is_type_compatible(b_t, FlowValueType::Float)
-                {
-                    diagnostics.push(make_flow_diag(
-                        flow_id,
-                        Some(nid),
-                        "FLOW_TYPE_MISMATCH",
-                        "比较节点仅支持数值输入",
-                    ));
-                    has_error = true;
-                    continue;
-                }
-                let op = match node.params.get("op").and_then(|v| v.as_str()).unwrap_or("gt") {
-                    "gte" => ">=",
-                    "lt" => "<",
-                    "lte" => "<=",
-                    "eq" => "==",
-                    "neq" => "!=",
-                    _ => ">",
-                };
-                let ae = cast_if_needed(&a_expr, a_t, FlowValueType::Float);
-                let be = cast_if_needed(&b_expr, b_t, FlowValueType::Float);
-                stmts.push(format!("const int {var_name} = (({ae}) {op} ({be})) ? 1 : 0;"));
-                port_outputs.insert((nid, "out".to_string()), (var_name.clone(), FlowValueType::Bool));
-            }
-            "logic" => {
-                let op = node.params.get("op").and_then(|v| v.as_str()).unwrap_or("and");
-                let Some((a_expr, a_t)) = get_input(&incoming, &port_outputs, nid, "a") else {
-                    diagnostics.push(make_flow_diag(
-                        flow_id,
-                        Some(nid),
-                        "FLOW_MISSING_INPUT",
-                        "逻辑节点缺少 `a` 输入",
-                    ));
-                    has_error = true;
-                    continue;
-                };
-                if a_t != FlowValueType::Bool {
-                    diagnostics.push(make_flow_diag(
-                        flow_id,
-                        Some(nid),
-                        "FLOW_TYPE_MISMATCH",
-                        "逻辑节点输入须为 bool",
-                    ));
-                    has_error = true;
-                    continue;
-                }
-                if op == "not" {
-                    stmts.push(format!("const int {var_name} = (!({a_expr})) ? 1 : 0;"));
-                } else {
-                    let Some((b_expr, b_t)) = get_input(&incoming, &port_outputs, nid, "b") else {
-                        diagnostics.push(make_flow_diag(
-                            flow_id,
-                            Some(nid),
-                            "FLOW_MISSING_INPUT",
-                            "逻辑节点缺少 `b` 输入",
-                        ));
-                        has_error = true;
-                        continue;
-                    };
-                    if b_t != FlowValueType::Bool {
-                        diagnostics.push(make_flow_diag(
-                            flow_id,
-                            Some(nid),
-                            "FLOW_TYPE_MISMATCH",
-                            "逻辑节点输入须为 bool",
-                        ));
-                        has_error = true;
-                        continue;
-                    }
-                    let c_op = if op == "or" { "||" } else { "&&" };
-                    stmts.push(format!(
-                        "const int {var_name} = (({a_expr}) {c_op} ({b_expr})) ? 1 : 0;"
-                    ));
-                }
-                port_outputs.insert((nid, "out".to_string()), (var_name.clone(), FlowValueType::Bool));
-            }
-            "mux" => {
-                let Some((c_expr, c_t)) = get_input(&incoming, &port_outputs, nid, "cond") else {
-                    diagnostics.push(make_flow_diag(
-                        flow_id,
-                        Some(nid),
-                        "FLOW_MISSING_INPUT",
-                        "选择节点缺少 `cond` 输入",
-                    ));
-                    has_error = true;
-                    continue;
-                };
-                let Some((a_expr, a_t)) = get_input(&incoming, &port_outputs, nid, "a") else {
-                    diagnostics.push(make_flow_diag(
-                        flow_id,
-                        Some(nid),
-                        "FLOW_MISSING_INPUT",
-                        "选择节点缺少 `a` 输入",
-                    ));
-                    has_error = true;
-                    continue;
-                };
-                let Some((b_expr, b_t)) = get_input(&incoming, &port_outputs, nid, "b") else {
-                    diagnostics.push(make_flow_diag(
-                        flow_id,
-                        Some(nid),
-                        "FLOW_MISSING_INPUT",
-                        "选择节点缺少 `b` 输入",
-                    ));
-                    has_error = true;
-                    continue;
-                };
-                if c_t != FlowValueType::Bool {
-                    diagnostics.push(make_flow_diag(
-                        flow_id,
-                        Some(nid),
-                        "FLOW_TYPE_MISMATCH",
-                        "选择节点 `cond` 须为 bool",
-                    ));
-                    has_error = true;
-                    continue;
-                }
-                let out_t = if a_t == b_t {
-                    a_t
-                } else if is_type_compatible(a_t, b_t) {
-                    b_t
-                } else if is_type_compatible(b_t, a_t) {
-                    a_t
-                } else {
-                    diagnostics.push(make_flow_diag(
-                        flow_id,
-                        Some(nid),
-                        "FLOW_TYPE_MISMATCH",
-                        "选择节点 `a` 与 `b` 类型不兼容",
-                    ));
-                    has_error = true;
-                    continue;
-                };
-                let ae = cast_if_needed(&a_expr, a_t, out_t);
-                let be = cast_if_needed(&b_expr, b_t, out_t);
-                let c_t_str = out_t.c_type(prefix);
-                stmts.push(format!(
-                    "const {c_t_str} {var_name} = ({c_expr}) ? ({ae}) : ({be});"
-                ));
-                port_outputs.insert((nid, "out".to_string()), (var_name.clone(), out_t));
-            }
-            "edge" => {
-                let Some((in_expr, in_t)) = get_input(&incoming, &port_outputs, nid, "in") else {
-                    diagnostics.push(make_flow_diag(
-                        flow_id,
-                        Some(nid),
-                        "FLOW_MISSING_INPUT",
-                        "边沿检测节点缺少 `in` 输入",
-                    ));
-                    has_error = true;
-                    continue;
-                };
-                if in_t != FlowValueType::Bool {
-                    diagnostics.push(make_flow_diag(
-                        flow_id,
-                        Some(nid),
-                        "FLOW_TYPE_MISMATCH",
-                        "边沿检测节点仅接受 bool 输入",
-                    ));
-                    has_error = true;
-                    continue;
-                }
-                let prev_var = format!("{prefix}__edge_{}_{}", sanitize_c_ident(flow_id), sanitize_c_ident(nid));
-                static_decls.push(format!("static int {prev_var} = 0;"));
-                let mode = node.params.get("mode").and_then(|v| v.as_str()).unwrap_or("rising");
-                let cur_var = format!("{var_name}_cur");
-                stmts.push(format!("const int {cur_var} = ({in_expr}) ? 1 : 0;"));
-                if mode == "falling" {
-                    stmts.push(format!("const int {var_name} = ({prev_var} && !{cur_var}) ? 1 : 0;"));
-                } else {
-                    stmts.push(format!("const int {var_name} = (!{prev_var} && {cur_var}) ? 1 : 0;"));
-                }
-                stmts.push(format!("{prev_var} = {cur_var};"));
-                port_outputs.insert((nid, "out".to_string()), (var_name.clone(), FlowValueType::Bool));
-            }
-            "text_select" => {
-                let Some((in_expr, in_t)) = get_input(&incoming, &port_outputs, nid, "in") else {
-                    diagnostics.push(make_flow_diag(
-                        flow_id,
-                        Some(nid),
-                        "FLOW_MISSING_INPUT",
-                        "文本选择节点缺少 `in` 输入",
-                    ));
-                    has_error = true;
-                    continue;
-                };
-                if in_t != FlowValueType::Int32 && in_t != FlowValueType::Bool {
-                    diagnostics.push(make_flow_diag(
-                        flow_id,
-                        Some(nid),
-                        "FLOW_TYPE_MISMATCH",
-                        "文本选择节点仅接受 int32 或 bool 索引",
-                    ));
-                    has_error = true;
-                    continue;
-                }
-                let cases = node
-                    .params
-                    .get("cases")
-                    .and_then(|v| v.as_array())
-                    .cloned()
-                    .unwrap_or_default();
-                let def_str = node
-                    .params
-                    .get("default")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let tbl_var = format!("{prefix}__ts_{}_{}", sanitize_c_ident(flow_id), sanitize_c_ident(nid));
-                let mut literals = Vec::new();
-                for c in &cases {
-                    let s = c.as_str().unwrap_or("").replace('\\', "\\\\").replace('"', "\\\"");
-                    literals.push(format!("\"{s}\""));
-                }
-                if literals.is_empty() {
-                    literals.push("\"\"".to_string());
-                }
-                let def_esc = def_str.replace('\\', "\\\\").replace('"', "\\\"");
-                static_decls.push(format!(
-                    "static const char* const {tbl_var}[] = {{ {} }};",
-                    literals.join(", ")
-                ));
-                let count = cases.len();
-                stmts.push(format!(
-                    "const int32_t {var_name}_idx = (int32_t)({in_expr});"
-                ));
-                stmts.push(format!(
-                    "const char* {var_name} = ({var_name}_idx >= 0 && {var_name}_idx < {count}) ? {tbl_var}[{var_name}_idx] : \"{def_esc}\";"
-                ));
-                port_outputs.insert((nid, "out".to_string()), (var_name.clone(), FlowValueType::Text));
-            }
-            "code_fn" => {
-                let fn_name = node.node_ref.as_deref().unwrap_or("");
-                let Some(fn_info) = fn_map.get(fn_name) else {
-                    diagnostics.push(make_flow_diag(
-                        flow_id,
-                        Some(nid),
-                        "FLOW_UNKNOWN_CODE_FN",
-                        format!("代码函数 `{fn_name}` 不存在（可能已在代码页重命名或删除）"),
-                    ));
-                    has_error = true;
-                    continue;
-                };
-                if !fn_info.wireable {
-                    diagnostics.push(make_flow_diag(
-                        flow_id,
-                        Some(nid),
-                        "FLOW_UNWIREABLE_CODE_FN",
-                        format!(
-                            "代码函数 `{fn_name}` 不可连线：{}",
-                            fn_info.unsupported_reason.as_deref().unwrap_or("签名不兼容")
-                        ),
-                    ));
-                    has_error = true;
-                    continue;
-                }
-                let mut call_args = Vec::new();
-                for (p_idx, param) in fn_info.params.iter().enumerate() {
-                    let port_by_idx = format!("p{p_idx}");
-                    let got = get_input(&incoming, &port_outputs, nid, &param.name)
-                        .or_else(|| get_input(&incoming, &port_outputs, nid, &port_by_idx));
-                    let Some((arg_expr, arg_t)) = got else {
-                        diagnostics.push(make_flow_diag(
-                            flow_id,
-                            Some(nid),
-                            "FLOW_MISSING_INPUT",
-                            format!("代码节点 `{fn_name}` 缺少参数 `{}` 输入", param.name),
-                        ));
-                        has_error = true;
-                        continue;
-                    };
-                    let expected_t = param.port_type.unwrap();
-                    if !is_type_compatible(arg_t, expected_t) {
-                        diagnostics.push(make_flow_diag(
-                            flow_id,
-                            Some(nid),
-                            "FLOW_TYPE_MISMATCH",
-                            format!("代码节点 `{fn_name}` 参数 `{}` 类型不匹配", param.name),
-                        ));
-                        has_error = true;
-                        continue;
-                    }
-                    call_args.push(cast_if_needed(&arg_expr, arg_t, expected_t));
-                }
-                if let Some(ret_t) = fn_info.port_return {
-                    let c_t = ret_t.c_type(prefix);
-                    stmts.push(format!(
-                        "const {c_t} {var_name} = {fn_name}({});",
-                        call_args.join(", ")
-                    ));
-                    port_outputs.insert((nid, "out".to_string()), (var_name.clone(), ret_t));
-                }
-            }
-            "graphic_sink" => {
-                let target = node.node_ref.as_deref().unwrap_or("");
-                let Some((g, field)) = resolve_graphic_target(doc, target) else {
-                    diagnostics.push(make_flow_diag(
-                        flow_id,
-                        Some(nid),
-                        "FLOW_UNKNOWN_SINK_TARGET",
-                        format!("找不到汇目标 `{target}` 对应的图元"),
-                    ));
-                    has_error = true;
-                    continue;
-                };
-                if !validate_field_for_graphic(g, field) {
-                    diagnostics.push(make_flow_diag(
-                        flow_id,
-                        Some(nid),
-                        "FLOW_INVALID_SINK_FIELD",
-                        format!("图元 `{}` 不支持字段 `{field}`", g.figure_name()),
-                    ));
-                    has_error = true;
-                    continue;
-                }
-                let Some((in_expr, in_t)) = get_input(&incoming, &port_outputs, nid, "in") else {
-                    diagnostics.push(make_flow_diag(
-                        flow_id,
-                        Some(nid),
-                        "FLOW_MISSING_INPUT",
-                        format!("图元汇节点 `{target}` 缺少 `in` 输入"),
-                    ));
-                    has_error = true;
-                    continue;
-                };
-                let expected = field_expected_type(field, g);
-                if !is_type_compatible(in_t, expected) {
-                    diagnostics.push(make_flow_diag(
-                        flow_id,
-                        Some(nid),
-                        "FLOW_TYPE_MISMATCH",
-                        format!(
-                            "图元汇 `{target}` 期望 {:?}，收到 {:?}",
-                            expected, in_t
-                        ),
-                    ));
-                    has_error = true;
-                    continue;
-                }
-                let g_enum = graphic_enum_map
-                    .get(g.id())
-                    .cloned()
-                    .unwrap_or_else(|| "0".to_string());
-                let val_expr = cast_if_needed(&in_expr, in_t, expected);
-                let setter_call = emit_setter_call(prefix, &g_enum, g, field, &val_expr);
-                stmts.push(setter_call);
-            }
-            other => {
-                diagnostics.push(make_flow_diag(
-                    flow_id,
-                    Some(nid),
-                    "FLOW_UNKNOWN_NODE_KIND",
-                    format!("未知节点类型 `{other}`"),
-                ));
-                has_error = true;
-            }
-        }
-
-        node_lines.insert(nid, stmts);
-    }
-
-    if has_error {
-        return;
-    }
-
-    if profile.mode == CodegenMode::Mapping {
-        for nid in &topo {
-            if let Some(lines) = node_lines.get(nid) {
-                mapping_sync_lines.extend(lines.clone());
-            }
-        }
-    } else if !api_entries.is_empty() {
-        for entry in api_entries {
-            let fn_name = entry
-                .params
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or(flow_id)
-                .to_string();
-            if !is_valid_c_ident(&fn_name) {
-                diagnostics.push(make_flow_diag(
-                    flow_id,
-                    Some(&entry.id),
-                    "FLOW_INVALID_API_NAME",
-                    format!("API 接口函数名 `{fn_name}` 非法"),
-                ));
-                continue;
-            }
-            let group = entry
-                .params
-                .get("group")
-                .and_then(|v| v.as_str())
-                .unwrap_or("custom")
-                .to_string();
-            let public = entry
-                .params
-                .get("public")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
-            let args = entry
-                .params
-                .get("args")
-                .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default();
-            let parsed_args: Vec<(String, FlowValueType)> = args
-                .iter()
-                .map(|a| {
-                    let n = a.get("name").and_then(|v| v.as_str()).unwrap_or("val").to_string();
-                    let t = a
-                        .get("type")
-                        .and_then(|v| v.as_str())
-                        .and_then(parse_value_type_str)
-                        .unwrap_or(FlowValueType::Float);
-                    (n, t)
-                })
-                .collect();
-
-            // 收集从该 api_entry 可达的下游节点（加上它们依赖的纯源常量）
-            let mut reachable: BTreeSet<&str> = BTreeSet::new();
-            let mut stack = vec![entry.id.as_str()];
-            while let Some(u) = stack.pop() {
-                if reachable.insert(u) {
-                    if let Some(nexts) = adj.get(u) {
-                        for &v in nexts {
-                            stack.push(v);
-                        }
-                    }
-                }
-            }
-            // 再反向补齐依赖的 const / session_state 节点
-            let mut need_closure = true;
-            while need_closure {
-                need_closure = false;
-                for &u in &reachable.clone() {
-                    for ((to_n, _), (from_n, _)) in &incoming {
-                        if *to_n == u && !reachable.contains(from_n) {
-                            reachable.insert(from_n);
-                            need_closure = true;
-                        }
-                    }
-                }
-            }
-
-            let mut body_lines = Vec::new();
-            for (arg_n, _) in &parsed_args {
-                body_lines.push(format!("(void){arg_n};"));
-            }
-            for &nid in &topo {
-                if reachable.contains(nid)
-                    && let Some(lines) = node_lines.get(nid)
-                {
-                    body_lines.extend(lines.clone());
-                }
-            }
-            body_lines.push("return 1;".to_string());
-
-            api_functions.push(CompiledApiFlowFn {
-                name: fn_name,
-                group,
-                public,
-                params: parsed_args,
-                body_lines,
-            });
-        }
-    } else if !topo.is_empty() {
+        return None;
+    };
+    if port.is_empty() || port.contains('.') {
         diagnostics.push(make_flow_diag(
-            flow_id,
+            flow,
+            Some(id),
+            "FLOW_UNKNOWN_PORT",
+            format!("端点 `{value}` 应为 节点ID.参数名"),
+        ));
+        return None;
+    }
+    Some((index, port))
+}
+
+type Incoming<'a> = HashMap<(usize, &'a str), (usize, &'a str)>;
+
+fn compile_single_flow<'a>(
+    flow: &str,
+    graph: &'a FlowGraph,
+    catalog: &Catalog<'a>,
+    out: &mut CompiledFlows,
+) {
+    let diagnostics = &mut out.diagnostics;
+    let api = catalog.profile.mode == CodegenMode::Api;
+    if flow.trim().is_empty() || flow.contains('.') {
+        diagnostics.push(make_flow_diag(
+            flow,
+            None,
+            "PROFILE_NAME_CONFLICT",
+            "图 ID 不能为空或包含点号",
+        ));
+    }
+    let count = graph.nodes.len();
+    if count == 0 && graph.edges.is_empty() {
+        return;
+    }
+    let mut ids = HashMap::with_capacity(count);
+    let mut ops = Vec::with_capacity(count);
+    let mut entry = None;
+    for (i, node) in graph.nodes.iter().enumerate() {
+        let id = node.id.as_str();
+        if ids.insert(id, i).is_some() || id.trim().is_empty() || id.contains('.') {
+            diagnostics.push(make_flow_diag(
+                flow,
+                Some(id),
+                "PROFILE_NAME_CONFLICT",
+                format!("节点 ID `{id}` 为空、重复或包含点号"),
+            ));
+        }
+        if api && node.kind == "api_entry" && entry.replace(i).is_some() {
+            diagnostics.push(make_flow_diag(
+                flow,
+                Some(id),
+                "FLOW_API_MULTI_ENTRY",
+                "一张图只能有一个公开入口，不能混用不同入口的参数",
+            ));
+        }
+        ops.push(match catalog.resolve(node) {
+            Ok(op) => Some(op),
+            Err((code, message)) => {
+                diagnostics.push(make_flow_diag(flow, Some(id), code, message));
+                None
+            }
+        });
+    }
+    if api && entry.is_none() {
+        diagnostics.push(make_flow_diag(
+            flow,
             None,
             "FLOW_API_NO_ENTRY",
-            "api 模式下的节点图需要至少一个 `api_entry` 公开接口入口节点",
+            "非空公开 API 图需要一个公开入口",
         ));
     }
+    if let Some(index) = entry {
+        let id = &graph.nodes[index].id;
+        if !graph.nodes.iter().any(|n| n.kind == "graphic_sink") {
+            diagnostics.push(make_flow_diag(
+                flow,
+                Some(id),
+                "FLOW_UNUSED_OUTPUT",
+                "公开入口没有图元目标",
+            ));
+        }
+        if let Some(Operation::Entry { args, .. }) = &ops[index] {
+            for op in ops.iter().flatten() {
+                if let Operation::Call { callee, .. } = op
+                    && args.iter().any(|(arg, _)| arg == callee)
+                {
+                    diagnostics.push(make_flow_diag(
+                        flow,
+                        Some(id),
+                        "PROFILE_NAME_CONFLICT",
+                        format!("入口参数 `{callee}` 遮蔽同名函数"),
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut incoming = Incoming::new();
+    let mut adj = vec![Vec::new(); count];
+    let mut degrees = vec![0usize; count];
+    let mut edge_ids = HashSet::new();
+    for edge in &graph.edges {
+        if let Some(id) = edge.id.as_deref()
+            && (id.trim().is_empty() || !edge_ids.insert(id))
+        {
+            diagnostics.push(make_flow_diag(
+                flow,
+                None,
+                "PROFILE_NAME_CONFLICT",
+                format!("连线 ID `{id}` 为空或重复"),
+            ));
+        }
+        let source = endpoint(&edge.from, &ids, flow, diagnostics);
+        let target = endpoint(&edge.to, &ids, flow, diagnostics);
+        let (Some((from, output)), Some((to, input))) = (source, target) else {
+            continue;
+        };
+        let id = graph.nodes[to].id.as_str();
+        if incoming.insert((to, input), (from, output)).is_some() {
+            diagnostics.push(make_flow_diag(
+                flow,
+                Some(id),
+                "FLOW_PORT_MULTI_IN",
+                format!("输入参数 `{input}` 只能连接一条边"),
+            ));
+        }
+        adj[from].push(to);
+        degrees[to] += 1;
+        let actual = ops[from].as_ref().and_then(|op| op.output(output));
+        let expected = ops[to]
+            .as_ref()
+            .and_then(|op| op.inputs().iter().find(|p| p.0 == input).map(|p| p.1));
+        if ops[from].is_some() && actual.is_none() {
+            diagnostics.push(make_flow_diag(
+                flow,
+                Some(&graph.nodes[from].id),
+                "FLOW_UNKNOWN_PORT",
+                format!("`{}` 不是有效的输出端口", edge.from),
+            ));
+        }
+        if ops[to].is_some() && expected.is_none() {
+            diagnostics.push(make_flow_diag(
+                flow,
+                Some(id),
+                "FLOW_UNKNOWN_PORT",
+                format!("`{}` 不是有效的输入端口", edge.to),
+            ));
+        }
+        if let (Some(src), Some(dst)) = (actual, expected)
+            && src != dst
+            && !(src == FlowValueType::Int32 && dst == FlowValueType::Float)
+        {
+            diagnostics.push(make_flow_diag(
+                flow,
+                Some(id),
+                "FLOW_TYPE_MISMATCH",
+                format!("参数 `{input}` 需要 {dst:?}，`{}` 提供 {src:?}", edge.from),
+            ));
+        }
+    }
+    for (i, op) in ops.iter().enumerate() {
+        let Some(op) = op else { continue };
+        let id = graph.nodes[i].id.as_str();
+        for &(param, _) in op.inputs() {
+            if !incoming.contains_key(&(i, param)) {
+                diagnostics.push(make_flow_diag(
+                    flow,
+                    Some(id),
+                    "FLOW_MISSING_INPUT",
+                    format!("节点 `{id}` 的参数 `{param}` 尚未连接"),
+                ));
+            }
+        }
+        if let Operation::Call { callee, .. } = op {
+            if adj[i].is_empty() {
+                diagnostics.push(make_flow_diag(
+                    flow,
+                    Some(id),
+                    "FLOW_UNUSED_OUTPUT",
+                    format!("函数 `{callee}` 的返回值没有连接目标"),
+                ));
+            }
+            if !api && *callee == "now_ms" {
+                diagnostics.push(make_flow_diag(
+                    flow,
+                    Some(id),
+                    "PROFILE_NAME_CONFLICT",
+                    "函数 `now_ms` 与同步函数的参数同名",
+                ));
+            }
+        }
+    }
+
+    // 同时就绪时按原节点顺序执行，不依赖哈希表或连线的插入次序。
+    let mut ready: BTreeSet<_> = (0..count).filter(|&i| degrees[i] == 0).collect();
+    let mut topo = Vec::with_capacity(count);
+    while let Some(i) = ready.pop_first() {
+        topo.push(i);
+        for &next in &adj[i] {
+            degrees[next] -= 1;
+            if degrees[next] == 0 {
+                ready.insert(next);
+            }
+        }
+    }
+    if let Some(i) = degrees.iter().position(|&n| n > 0) {
+        diagnostics.push(make_flow_diag(
+            flow,
+            Some(&graph.nodes[i].id),
+            "FLOW_CYCLE_DETECTED",
+            "节点图中存在环路，请断开循环依赖",
+        ));
+    }
+    if !diagnostics.is_empty() {
+        return;
+    }
+
+    let prefix = &catalog.profile.prefix;
+    let mut lines = Vec::new();
+    let mut signature = None;
+    if let Some(index) = entry {
+        let Some(Operation::Entry { name, group, args }) = &ops[index] else {
+            unreachable!()
+        };
+        for &(arg, _) in args {
+            if !incoming
+                .values()
+                .any(|&(src, port)| src == index && port == arg)
+            {
+                lines.push(format!("(void){arg};"));
+            }
+        }
+        lines.push(format!("int {prefix}__flow_ok = 1;"));
+        signature = Some((*name, *group, args));
+    }
+    let indent = if api { 4 } else { 8 };
+    for i in topo {
+        let op = ops[i].as_ref().expect("validated node");
+        let input = |port| get_input(prefix, &ops, &incoming, i, port);
+        let local = |ty: FlowValueType| match ty {
+            FlowValueType::Text => format!("const char* const {prefix}__flow_{i} = "),
+            _ => format!("const {} {prefix}__flow_{i} = ", ty.c_type(prefix)),
+        };
+        match op {
+            Operation::Entry { .. } => {}
+            Operation::Value { ty, expr } => {
+                if !adj[i].is_empty() {
+                    lines.push(format!("{}{expr};", local(*ty)));
+                }
+            }
+            Operation::Call {
+                callee,
+                args,
+                result,
+            } => {
+                let params: Vec<_> = args.iter().copied().map(input).collect();
+                lines.push(call_statement(
+                    &format!("{}{callee}", local(*result)),
+                    &params,
+                    indent,
+                ));
+            }
+            Operation::Sink {
+                graphic,
+                field,
+                id,
+                input: port,
+            } => {
+                let value = input(*port);
+                let lead = if api {
+                    format!("{prefix}__flow_ok &= ")
+                } else {
+                    String::new()
+                };
+                lines.push(setter_call(
+                    prefix, id, graphic, field, &value, &lead, indent,
+                ));
+            }
+        }
+    }
+    if let Some((name, group, args)) = signature {
+        lines.push(format!("return {prefix}__flow_ok;"));
+        out.api_functions.push(CompiledApiFlowFn {
+            name: name.to_string(),
+            group: group.replace(['\n', '\r'], " ").replace("*/", "* /"),
+            public: true,
+            params: args
+                .iter()
+                .map(|&(name, ty)| (name.to_string(), ty))
+                .collect(),
+            body_lines: lines,
+        });
+    } else if !lines.is_empty() {
+        out.mapping_sync_lines.push("{".into());
+        out.mapping_sync_lines
+            .extend(lines.into_iter().map(|line| format!("    {line}")));
+        out.mapping_sync_lines.push("}".into());
+    }
 }
 
+/// 输入和类型均已校验；只有 int32 → float 需要显式转换。
 fn get_input<'a>(
-    incoming: &HashMap<(&'a str, &'a str), (&'a str, &'a str)>,
-    port_outputs: &HashMap<(&'a str, String), (String, FlowValueType)>,
-    node_id: &str,
-    port: &str,
-) -> Option<(String, FlowValueType)> {
-    let (src_n, src_p) = incoming.get(&(node_id, port))?;
-    port_outputs.get(&(*src_n, (*src_p).to_string())).cloned()
+    prefix: &str,
+    ops: &[Option<Operation<'_>>],
+    incoming: &Incoming<'a>,
+    node: usize,
+    (name, expected): Port<'a>,
+) -> Cow<'a, str> {
+    let &(src, port) = &incoming[&(node, name)];
+    let source = ops[src].as_ref().expect("validated source");
+    let expr = match source {
+        Operation::Entry { .. } => Cow::Borrowed(port),
+        _ => Cow::Owned(format!("{prefix}__flow_{src}")),
+    };
+    if source.output(port) == Some(FlowValueType::Int32) && expected == FlowValueType::Float {
+        Cow::Owned(format!("((float)({expr}))"))
+    } else {
+        expr
+    }
 }
 
-pub fn emit_setter_call(
+/// 首行缩进由模板提供；续行按所在函数体的实际缩进排版，绝不拆解用户表达式。
+pub(crate) fn call_statement(head: &str, args: &[impl AsRef<str>], indent: usize) -> String {
+    let width = head.len()
+        + 3
+        + args.iter().map(|s| s.as_ref().len()).sum::<usize>()
+        + args.len().saturating_sub(1) * 2;
+    let wrap = indent + width > 100 && !args.is_empty();
+    let mut line = String::with_capacity(width);
+    line.push_str(head);
+    line.push('(');
+    for (i, arg) in args.iter().enumerate() {
+        if i != 0 {
+            line.push_str(if wrap { "," } else { ", " });
+        }
+        if wrap {
+            write!(line, "\n{:width$}", "", width = indent + 4).unwrap();
+        }
+        line.push_str(arg.as_ref());
+    }
+    if wrap {
+        write!(line, "\n{:indent$}", "").unwrap();
+    }
+    line.push_str(");");
+    line
+}
+
+/// 图和直接绑定共用；调用方先用 validate_field_for_graphic 检查字段。
+pub(crate) fn setter_call(
     prefix: &str,
     g_enum: &str,
-    graphic: &crate::model::MkuiGraphic,
+    graphic: &MkuiGraphic,
     field: &str,
     val_expr: &str,
+    lead: &str,
+    indent: usize,
 ) -> String {
-    match field {
-        "value" => match graphic {
-            crate::model::MkuiGraphic::Float { .. } => {
-                format!("{prefix}__set_float({g_enum}, {val_expr});")
-            }
-            _ => format!("{prefix}__set_int({g_enum}, {val_expr});"),
-        },
-        "percent" => format!("{prefix}__set_percent({g_enum}, {val_expr});"),
-        "color" => format!("{prefix}__set_color({g_enum}, {val_expr});"),
-        "text" => format!("{prefix}__set_text_cstr({g_enum}, {val_expr});"),
-        "visible" => format!("{prefix}__set_visible({g_enum}, {val_expr});"),
-        "x" => format!("{prefix}__set_geom({g_enum}, 0, {val_expr});"),
-        "y" => format!("{prefix}__set_geom({g_enum}, 1, {val_expr});"),
-        "end_x" => format!("{prefix}__set_geom({g_enum}, 2, {val_expr});"),
-        "end_y" => format!("{prefix}__set_geom({g_enum}, 3, {val_expr});"),
-        "radius" => format!("{prefix}__set_geom({g_enum}, 4, {val_expr});"),
-        "start_angle" => format!("{prefix}__set_geom({g_enum}, 5, {val_expr});"),
-        "end_angle" => format!("{prefix}__set_geom({g_enum}, 6, {val_expr});"),
-        "width" => format!("{prefix}__set_geom({g_enum}, 7, {val_expr});"),
-        _ => format!("(void)({val_expr});"),
-    }
+    let setter = match field {
+        "value" if matches!(graphic, MkuiGraphic::Float { .. }) => "float",
+        "value" => "int",
+        "percent" => "percent",
+        "color" => "color",
+        "text" => "text_cstr",
+        "visible" => "visible",
+        _ => {
+            let code = match field {
+                "x" => "0",
+                "y" => "1",
+                "end_x" => "2",
+                "end_y" => "3",
+                "radius" => "4",
+                "start_angle" => "5",
+                "end_angle" => "6",
+                "width" => "7",
+                _ => unreachable!("field checked by validate_field_for_graphic"),
+            };
+            return call_statement(
+                &format!("{lead}{prefix}__set_geom"),
+                &[g_enum, code, val_expr],
+                indent,
+            );
+        }
+    };
+    call_statement(
+        &format!("{lead}{prefix}__set_{setter}"),
+        &[g_enum, val_expr],
+        indent,
+    )
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
     use super::*;
-    use crate::model::{MkuiFrame, MkuiGraphic, MkuiGroup};
-    use crate::profile::{FlowEdge, FlowGraph, FlowNode, get_preset};
+    use crate::codefile::parse_c_file;
+    use crate::model::MkuiFrame;
+    use crate::profile::{CallArg, CallSpec, FlowEdge, SymbolRef};
+    use serde_json::{Value, json};
 
-    #[test]
-    fn detects_cycle_and_missing_code_fn() {
-        let doc = MkuiDocument {
+    const PATH: &str = "logic/power.c";
+    const SOURCE: &str = "// 电量换算\nfloat scaled(float raw, float gain, float offset) {\n    return raw * gain + offset;\n}\n";
+
+    fn doc() -> MkuiDocument {
+        let frame = MkuiFrame {
+            id: "f1".into(),
+            name: "Main".into(),
+            groups: vec![],
+            graphics: vec![MkuiGraphic::Float {
+                id: "fg1".into(),
+                figure_name: "BAT".into(),
+                display_name: "电量".into(),
+                var_key: Some("bat.val".into()),
+                group_id: "g1".into(),
+                layer: 1,
+                color: 2,
+                line_width: 2,
+                dynamic: true,
+                visible: true,
+                locked: false,
+                x: 100,
+                y: 200,
+                font_size: 20,
+                value: 12.0,
+            }],
+        };
+        let second = MkuiFrame {
+            id: "f2".into(),
+            name: "Other".into(),
+            ..frame.clone()
+        };
+        MkuiDocument {
             schema_version: 1,
             project_id: "p".into(),
             name: "n".into(),
-            description: "".into(),
+            description: String::new(),
             robot_role: "infantry_3".into(),
             active_frame_id: "f1".into(),
-            frames: vec![MkuiFrame {
-                id: "f1".into(),
-                name: "Main".into(),
-                groups: vec![MkuiGroup {
-                    id: "g1".into(),
-                    name: "G".into(),
-                    visible: true,
-                    locked: false,
-                    collapsed: false,
-                }],
-                graphics: vec![MkuiGraphic::Float {
-                    id: "fg1".into(),
-                    figure_name: "BAT".into(),
-                    display_name: "电量".into(),
-                    var_key: Some("bat.val".into()),
-                    group_id: "g1".into(),
-                    layer: 1,
-                    color: 2,
-                    line_width: 2,
-                    dynamic: true,
-                    visible: true,
-                    locked: false,
-                    x: 100,
-                    y: 200,
-                    font_size: 20,
-                    value: 12.0,
-                }],
-            }],
-            created_at: "".into(),
-            updated_at: "".into(),
-        };
+            frames: vec![frame, second],
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
 
-        let mut profile = get_preset("generic-c").unwrap().profile;
-        profile.flows.insert(
-            "cyc".into(),
-            FlowGraph {
-                nodes: vec![
-                    FlowNode {
-                        id: "n1".into(),
-                        kind: "scale_offset".into(),
-                        node_ref: None,
-                        label: None,
-                        params: serde_json::json!({}),
-                        position: None,
-                    },
-                    FlowNode {
-                        id: "n2".into(),
-                        kind: "scale_offset".into(),
-                        node_ref: None,
-                        label: None,
-                        params: serde_json::json!({}),
-                        position: None,
-                    },
-                ],
-                edges: vec![
-                    FlowEdge { id: None, from: "n1.out".into(), to: "n2.in".into() },
-                    FlowEdge { id: None, from: "n2.out".into(), to: "n1.in".into() },
-                ],
-                layout: BTreeMap::new(),
-            },
+    fn node(id: &str, kind: &str, reference: Option<&str>, params: Value) -> FlowNode {
+        FlowNode {
+            id: id.into(),
+            kind: kind.into(),
+            node_ref: reference.map(str::to_owned),
+            label: None,
+            params,
+            position: None,
+        }
+    }
+
+    fn sink(id: &str, frame: &str) -> FlowNode {
+        node(
+            id,
+            "graphic_sink",
+            Some("bat.val.value"),
+            json!({
+                "frameId": frame, "graphicId": "fg1", "field": "value"
+            }),
+        )
+    }
+
+    fn edge(from: &str, to: &str) -> FlowEdge {
+        FlowEdge {
+            id: None,
+            from: from.into(),
+            to: to.into(),
+        }
+    }
+
+    fn battery() -> FlowGraph {
+        FlowGraph {
+            nodes: vec![
+                node(
+                    "api",
+                    "api_entry",
+                    None,
+                    json!({
+                        "name": "update_battery", "group": "电量", "args": [
+                            {"name":"pct","type":"float"},
+                            {"name":"gain","type":"float"},
+                            {"name":"offset","type":"float"}
+                        ]
+                    }),
+                ),
+                sink("first", "f1"),
+                sink("second", "f2"),
+                node("calc", "code_fn", Some("scaled"), json!({"file": PATH})),
+            ],
+            edges: vec![
+                edge("api.offset", "calc.offset"),
+                edge("calc.out", "second.in"),
+                edge("api.pct", "calc.raw"),
+                edge("calc.out", "first.in"),
+                edge("api.gain", "calc.gain"),
+            ],
+            ..FlowGraph::default()
+        }
+    }
+
+    fn enums() -> HashMap<String, String> {
+        HashMap::from([
+            ("f1:fg1".into(), "HUD_G_FIRST".into()),
+            ("f2:fg1".into(), "HUD_G_SECOND".into()),
+        ])
+    }
+
+    fn run(graph: FlowGraph) -> CompiledFlows {
+        let mut profile = CodegenProfile::default();
+        profile.flows.insert("battery".into(), graph);
+        let code = parse_c_file(PATH, SOURCE, &profile.prefix);
+        compile_flows(
+            &profile,
+            &doc(),
+            &BTreeMap::from([(PATH.into(), code.functions)]),
+            &enums(),
+            &HashMap::new(),
+        )
+    }
+
+    fn error(graph: FlowGraph, code: &str, node: &str) -> Diagnostic {
+        let out = run(graph);
+        assert!(out.api_functions.is_empty() && out.mapping_sync_lines.is_empty());
+        out.diagnostics
+            .iter()
+            .find(|d| {
+                d.code == code
+                    && d.flow_id.as_deref() == Some("battery")
+                    && d.node_id.as_deref() == Some(node)
+            })
+            .unwrap_or_else(|| panic!("expected {code} at {node}: {:?}", out.diagnostics))
+            .clone()
+    }
+
+    #[test]
+    fn named_parameters_are_ordered_by_signature_and_fan_out_once() {
+        let mut graph = battery();
+        let first = run(graph.clone());
+        assert!(first.diagnostics.is_empty(), "{:?}", first.diagnostics);
+        let function = &first.api_functions[0];
+        assert_eq!(function.name, "update_battery");
+        let body = function.body_lines.join("\n");
+        assert!(body.contains("scaled(pct, gain, offset)"), "{body}");
+        assert_eq!(body.matches("scaled(").count(), 1);
+        assert_eq!(body.matches("&= mk_hud__set_float(").count(), 2);
+        assert!(body.contains("HUD_G_FIRST") && body.contains("HUD_G_SECOND"));
+        assert!(!body.contains("return 1;"));
+        graph.edges.reverse();
+        assert_eq!(run(graph).api_functions[0].body_lines, function.body_lines);
+    }
+
+    #[test]
+    fn missing_changed_or_duplicate_connections_never_get_positional_defaults() {
+        let mut graph = battery();
+        graph.edges[0].to = "calc.p2".into();
+        assert!(
+            error(graph.clone(), "FLOW_MISSING_INPUT", "calc")
+                .message
+                .contains("offset")
         );
-        let res = compile_flows(&profile, &doc, &[], &HashMap::new(), &HashMap::new());
-        assert!(res.diagnostics.iter().any(|d| d.code == "FLOW_CYCLE_DETECTED"));
+        error(graph, "FLOW_UNKNOWN_PORT", "calc");
+        let mut graph = battery();
+        graph.edges[2].from = "api.out".into();
+        error(graph, "FLOW_UNKNOWN_PORT", "api");
+        let mut graph = battery();
+        graph.edges.push(edge("api.gain", "calc.raw"));
+        error(graph, "FLOW_PORT_MULTI_IN", "calc");
+        let mut graph = battery();
+        graph.nodes[0].params["args"][0]["type"] = json!("bool");
+        assert!(
+            error(graph, "FLOW_TYPE_MISMATCH", "calc")
+                .message
+                .contains("raw")
+        );
+        let mut graph = battery();
+        graph.edges[0] = edge("first.in", "api.offset");
+        error(graph, "FLOW_UNKNOWN_PORT", "first");
+    }
+
+    #[test]
+    fn path_identity_and_filtered_or_ambiguous_graphics_are_enforced() {
+        let mut graph = battery();
+        graph.nodes[3].params["file"] = json!("different/power.c");
+        error(graph, "FLOW_UNKNOWN_CODE_FN", "calc");
+        let mut graph = battery();
+        graph.nodes[2].params["graphicId"] = json!("deleted");
+        error(graph, "FLOW_UNKNOWN_SINK_TARGET", "second");
+        let mut profile = CodegenProfile::default();
+        profile.flows.insert("battery".into(), battery());
+        profile.frames.push("f1".into());
+        let code = parse_c_file(PATH, SOURCE, &profile.prefix);
+        let files = BTreeMap::from([(PATH.into(), code.functions)]);
+        let check =
+            |profile: &CodegenProfile, doc: &MkuiDocument, ids: &HashMap<String, String>| {
+                let out = compile_flows(profile, doc, &files, ids, &HashMap::new());
+                assert!(
+                    out.diagnostics
+                        .iter()
+                        .any(|d| d.code == "FLOW_UNKNOWN_SINK_TARGET"
+                            && d.node_id.as_deref() == Some("second"))
+                );
+                assert!(out.api_functions.is_empty());
+            };
+        check(&profile, &doc(), &enums());
+        profile.frames.clear();
+        let mut ids = enums();
+        ids.remove("f2:fg1");
+        check(&profile, &doc(), &ids);
+        let mut ambiguous = doc();
+        let duplicate = ambiguous.frames[1].graphics[0].clone();
+        ambiguous.frames[1].graphics.push(duplicate);
+        check(&profile, &ambiguous, &enums());
+    }
+
+    #[test]
+    fn rejects_cycles_mixed_entries_and_unconsumed_calls() {
+        let mut graph = battery();
+        graph.edges[0].from = "calc.out".into();
+        assert!(
+            run(graph)
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "FLOW_CYCLE_DETECTED")
+        );
+        let mut graph = battery();
+        let mut second = graph.nodes[0].clone();
+        second.id = "other".into();
+        second.params["name"] = json!("update_other");
+        graph.nodes.push(second);
+        graph.edges[0].from = "other.offset".into();
+        error(graph, "FLOW_API_MULTI_ENTRY", "other");
+        let mut graph = battery();
+        graph.edges[1].from = "api.pct".into();
+        graph.edges[3].from = "api.offset".into();
+        error(graph, "FLOW_UNUSED_OUTPUT", "calc");
+    }
+
+    #[test]
+    fn duplicate_or_reserved_names_block_linkage_even_in_unused_files() {
+        let mut graph = battery();
+        graph.nodes[0].params["name"] = json!("poll");
+        error(graph, "PROFILE_NAME_CONFLICT", "api");
+        let mut graph = battery();
+        graph.nodes[0].params["args"][1]["name"] = json!("class");
+        error(graph, "PROFILE_NAME_CONFLICT", "api");
+        let mut graph = battery();
+        graph.nodes[1].id = "second".into();
+        error(graph, "PROFILE_NAME_CONFLICT", "second");
+        let profile = CodegenProfile::default();
+        let mut files = BTreeMap::new();
+        for path in ["a.c", "other/a.c"] {
+            files.insert(
+                path.into(),
+                parse_c_file(path, SOURCE, &profile.prefix).functions,
+            );
+        }
+        let out = compile_flows(&profile, &doc(), &files, &enums(), &HashMap::new());
+        assert!(
+            out.diagnostics
+                .iter()
+                .any(|d| d.code == "PROFILE_NAME_CONFLICT"
+                    && d.file.as_deref() == Some("other/a.c")
+                    && d.line.is_some())
+        );
+    }
+
+    #[test]
+    fn zero_arg_entry_can_publish_session_or_typed_constants() {
+        let mut graph = FlowGraph {
+            nodes: vec![
+                node(
+                    "api",
+                    "api_entry",
+                    None,
+                    json!({"name":"refresh", "args":[]}),
+                ),
+                node("session", "session_state", Some("robot_id"), json!({})),
+                node(
+                    "literal",
+                    "const",
+                    None,
+                    json!({"type":"float", "value":1.25}),
+                ),
+                sink("first", "f1"),
+                sink("second", "f2"),
+            ],
+            edges: vec![
+                edge("session.out", "first.in"),
+                edge("literal.out", "second.in"),
+            ],
+            ..FlowGraph::default()
+        };
+        let out = run(graph.clone());
+        assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+        let body = out.api_functions[0].body_lines.join("\n");
+        assert!(body.contains("mk_hud_robot_id()") && body.contains("((float)"));
+        graph.nodes[2].params["value"] = json!("3.0f); danger()");
+        error(graph, "FLOW_INVALID_CONST", "literal");
+        assert!(run(FlowGraph::default()).diagnostics.is_empty());
+    }
+
+    #[test]
+    fn external_calls_share_one_result_per_graph_and_check_named_ports() {
+        let mut profile = CodegenProfile {
+            mode: CodegenMode::Mapping,
+            ..CodegenProfile::default()
+        };
+        profile.symbols = vec![
+            SymbolDecl {
+                id: "reading".into(),
+                label: String::new(),
+                value_type: FlowValueType::Int32,
+                target_ref: SymbolRef {
+                    symbol: Some("sensor".into()),
+                    ..SymbolRef::default()
+                },
+            },
+            SymbolDecl {
+                id: "power".into(),
+                label: String::new(),
+                value_type: FlowValueType::Float,
+                target_ref: SymbolRef {
+                    lang: SymbolLang::Cpp,
+                    call: Some(CallSpec {
+                        callee: "::power.sample".into(),
+                        args: ["raw", "gain", "offset"]
+                            .into_iter()
+                            .map(|name| CallArg {
+                                name: name.into(),
+                                arg_type: "float".into(),
+                                source: None,
+                            })
+                            .collect(),
+                        result: None,
+                    }),
+                    ..SymbolRef::default()
+                },
+            },
+        ];
+        let getters = HashMap::from([
+            ("reading".into(), (FlowValueType::Int32, "sensor".into())),
+            (
+                "power".into(),
+                (FlowValueType::Float, "mk_hud__sym_power".into()),
+            ),
+        ]);
+        let graph = FlowGraph {
+            nodes: vec![
+                node("source", "symbol_source", Some("symbol:reading"), json!({})),
+                node("gain", "const", None, json!({"type":"float", "value":8})),
+                node("offset", "const", None, json!({"type":"float", "value":20})),
+                node("sample", "external_fn", Some("symbol:power"), json!({})),
+                sink("first", "f1"),
+                sink("second", "f2"),
+            ],
+            edges: vec![
+                edge("offset.out", "sample.offset"),
+                edge("source.out", "sample.raw"),
+                edge("gain.out", "sample.gain"),
+                edge("sample.out", "first.in"),
+                edge("sample.out", "second.in"),
+            ],
+            ..FlowGraph::default()
+        };
+        profile.flows.insert("left".into(), graph.clone());
+        profile.flows.insert("right".into(), graph);
+        let compile =
+            |p: &CodegenProfile| compile_flows(p, &doc(), &BTreeMap::new(), &enums(), &getters);
+        let out = compile(&profile);
+        assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+        let body = out.mapping_sync_lines.join("\n");
+        assert_eq!(body.matches("mk_hud__sym_power(").count(), 2);
+        assert_eq!(body.matches("mk_hud__set_float(").count(), 4);
+        assert_eq!(body.matches('{').count(), 2);
+        assert!(body.contains("mk_hud__sym_power(\n"), "{body}");
+        let left = profile.flows.get_mut("left").unwrap();
+        left.edges.push(edge("source.out", "sample.gain"));
+        assert!(
+            compile(&profile)
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "FLOW_PORT_MULTI_IN")
+        );
+        profile.symbols.remove(1);
+        assert_eq!(
+            compile(&profile)
+                .diagnostics
+                .iter()
+                .filter(|d| d.code == "FLOW_UNKNOWN_SYMBOL")
+                .count(),
+            2
+        );
     }
 }
