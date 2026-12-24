@@ -58,13 +58,35 @@ impl FlowValueType {
     }
 }
 
-/// 指向用户已有代码符号或表达式的引用
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallArg {
+    #[serde(default)]
+    pub name: String,
+    #[serde(rename = "type", default)]
+    pub arg_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallSpec {
+    #[serde(default)]
+    pub callee: String,
+    #[serde(default)]
+    pub args: Vec<CallArg>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
+}
+
+/// 指向用户已有符号、表达式或按参数顺序声明的调用。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SymbolRef {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub symbol: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call: Option<CallSpec>,
     #[serde(default)]
     pub lang: SymbolLang,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -79,6 +101,7 @@ impl SymbolRef {
     pub fn is_empty(&self) -> bool {
         self.symbol.as_deref().unwrap_or("").trim().is_empty()
             && self.expr.as_deref().unwrap_or("").trim().is_empty()
+            && self.call.is_none()
     }
 }
 
@@ -226,7 +249,7 @@ pub struct FlowNode {
     pub node_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
-    #[serde(default)]
+    #[serde(default = "empty_node_params")]
     pub params: serde_json::Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position: Option<[f64; 2]>,
@@ -269,6 +292,8 @@ pub struct CodegenProfile {
     pub text_encoding: ProfileTextEncoding,
     #[serde(default)]
     pub frames: Vec<String>,
+    #[serde(default)]
+    pub libraries: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_frame: Option<String>,
     #[serde(default)]
@@ -295,7 +320,7 @@ impl Default for CodegenProfile {
 }
 
 fn default_schema() -> u32 {
-    1
+    2
 }
 
 fn default_base() -> String {
@@ -304,6 +329,10 @@ fn default_base() -> String {
 
 fn default_prefix() -> String {
     "mk_hud".to_string()
+}
+
+fn empty_node_params() -> serde_json::Value {
+    serde_json::Value::Object(serde_json::Map::new())
 }
 
 fn default_true() -> bool {
