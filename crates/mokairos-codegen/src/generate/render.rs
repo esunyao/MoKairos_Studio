@@ -1,6 +1,6 @@
 //! MiniJinja 代码渲染与多级基底模板覆写引擎
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -8,21 +8,22 @@ use minijinja::{Environment, context};
 use serde::Serialize;
 
 use crate::archive::pack::normalize_lf;
-use crate::codefile::{CodeFunctionInfo, parse_c_file};
+use crate::codefile::{parse_c_file, validate_code_paths};
 use crate::error::{AppError, AppResult, Diagnostic};
-use crate::flow::{compile_flows, emit_setter_call};
+use crate::flow::compile::{call_statement, setter_call};
+use crate::flow::{compile_flows, field_expected_type};
 use crate::model::{CodegenBundle, MkuiDocument, MkuiFrame, MkuiGraphic};
-use crate::protocol::encode::{
-    TextEncoding, encode_figure_with_encoding, encode_text_bytes,
-};
-use crate::protocol::validate::preflight_document;
 use crate::profile::{
-    CodegenMode, CodegenProfile, FlowValueType, ModeOrRef, ProfileTextEncoding, SymbolLang,
-    SymbolRef, TransportKind, resolve_graphic_target, validate_profile,
+    CodegenMode, CodegenProfile, FlowValueType, ProfileTextEncoding, TransportKind,
+    is_valid_prefix, parse_profile_toml, prepare_profile, resolve_graphic_target_in_frames,
+    validate_profile,
 };
+use crate::protocol::encode::{TextEncoding, encode_figure_with_encoding, encode_text_bytes};
+use crate::protocol::validate::preflight_document;
 
+use super::bindings::{Bindings, format_params};
 use super::symbols::allocate_unique_enum_suffix;
-use super::write::{compute_bundle_hash, sync_output_dir, write_if_changed};
+use super::write::{compute_bundle_hash, ensure_trailing_lf, sync_output_dir};
 
 pub const TEMPLATE_NAMES: &[&str] = &[
     "public_header.h.j2",
@@ -68,7 +69,9 @@ pub fn builtin_base_templates() -> BTreeMap<String, String> {
     );
     map.insert(
         "custom_scaffold.c.j2".into(),
-        normalize_lf(include_str!("../../templates/official/custom_scaffold.c.j2")),
+        normalize_lf(include_str!(
+            "../../templates/official/custom_scaffold.c.j2"
+        )),
     );
     map
 }
@@ -122,6 +125,7 @@ pub struct GeneratedProject {
 #[derive(Debug, Clone, Serialize)]
 struct FrameRenderItem {
     enum_name: String,
+    source_label: String,
     pack_offset: usize,
     pack_count: usize,
     graphic_offset: usize,
@@ -132,6 +136,7 @@ struct FrameRenderItem {
 #[derive(Debug, Clone, Serialize)]
 struct GraphicRenderItem {
     enum_name: String,
+    source_label: String,
     figure_name: String,
     kind: String,
     kind_code: u8,
@@ -160,18 +165,6 @@ struct PackRenderItem {
 }
 
 #[derive(Debug, Clone, Serialize)]
-struct CppShimItem {
-    signature: String,
-    body: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-struct CodeFileItem {
-    path: String,
-    content: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
 struct SimpleBindItem {
     period_ms: u32,
     setter_call: String,
@@ -179,6 +172,7 @@ struct SimpleBindItem {
 
 #[derive(Debug, Clone, Serialize)]
 struct ApiEndpointItem {
+    public: bool,
     name: String,
     group: String,
     c_param_sig: String,
@@ -221,70 +215,25 @@ fn graphic_kind_meta(g: &MkuiGraphic) -> (&'static str, u8, i32, i32, i32, i32) 
 
 fn format_c_hex_bytes(bytes: &[u8]) -> String {
     bytes
-        .iter()
-        .map(|b| format!("0x{b:02X}u"))
+        .chunks(15)
+        .map(|row| {
+            row.iter()
+                .map(|b| format!("0x{b:02X}u"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
         .collect::<Vec<_>>()
-        .join(", ")
+        .join(",\n        ")
 }
 
-fn format_symbol_expr(sym_ref: &SymbolRef, placeholders: &[(&str, &str)]) -> String {
-    if let Some(expr) = sym_ref.expr.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let mut s = expr.to_string();
-        for &(k, v) in placeholders {
-            s = s.replace(&format!("{{{k}}}"), v);
-        }
-        s
-    } else if let Some(sym) = sym_ref.symbol.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if placeholders.is_empty() {
-            sym.to_string()
-        } else {
-            let args = placeholders.iter().map(|(_, v)| *v).collect::<Vec<_>>().join(", ");
-            format!("{sym}({args})")
-        }
-    } else {
-        "0".to_string()
-    }
+fn comment_text(text: &str) -> String {
+    text.replace(['\r', '\n', '\0'], " ")
+        .replace("/*", "/ *")
+        .replace("*/", "* /")
 }
 
-fn register_symbol_include(
-    sym_ref: &SymbolRef,
-    c_includes: &mut BTreeSet<String>,
-    c_decls: &mut Vec<String>,
-    cpp_includes: &mut BTreeSet<String>,
-    cpp_decls: &mut Vec<String>,
-) {
-    let inc = sym_ref.include.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    let decl = sym_ref.decl.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    match sym_ref.lang {
-        SymbolLang::C => {
-            if let Some(i) = inc {
-                c_includes.insert(i.to_string());
-            }
-            if let Some(d) = decl
-                && !c_decls.contains(&d.to_string())
-            {
-                c_decls.push(d.to_string());
-            }
-        }
-        SymbolLang::Cpp => {
-            if let Some(i) = inc {
-                cpp_includes.insert(i.to_string());
-            }
-            if let Some(d) = decl
-                && !cpp_decls.contains(&d.to_string())
-            {
-                cpp_decls.push(d.to_string());
-            }
-        }
-    }
-}
-
-fn select_frames<'a>(
-    doc: &'a MkuiDocument,
-    profile: &CodegenProfile,
-    frames_override: Option<&[String]>,
-) -> Vec<&'a MkuiFrame> {
-    let filter: &[String] = frames_override.unwrap_or(&profile.frames);
+fn select_frames<'a>(doc: &'a MkuiDocument, profile: &CodegenProfile) -> Vec<&'a MkuiFrame> {
+    let filter = &profile.frames;
     if filter.is_empty() {
         return doc.frames.iter().collect();
     }
@@ -292,6 +241,17 @@ fn select_frames<'a>(
         .iter()
         .filter(|f| filter.iter().any(|k| k == &f.id || k == &f.name))
         .collect()
+}
+
+fn blocked_project(prefix: String, diagnostics: Vec<Diagnostic>) -> GeneratedProject {
+    GeneratedProject {
+        prefix,
+        files: BTreeMap::new(),
+        output_list: Vec::new(),
+        stamp_rel_path: String::new(),
+        input_hash: String::new(),
+        diagnostics,
+    }
 }
 
 /// 渲染完整 C/C++ 项目文件（Studio 预览、CLI 生成与直接导出共用此入口）
@@ -310,7 +270,13 @@ pub fn render_project(
         profile_text.to_string()
     };
 
-    let profile: CodegenProfile = toml::from_str(&effective_profile_str)?;
+    let mut profile = match prepare_profile(&effective_profile_str, doc, &bundle.code_files) {
+        Ok(profile) => profile,
+        Err(d) => return Ok(blocked_project(String::new(), vec![d])),
+    };
+    if let Some(frames) = &options.frames_override {
+        profile.frames.clone_from(frames);
+    }
     let prefix = profile.prefix.clone();
     let prefix_upper = prefix.to_ascii_uppercase();
 
@@ -334,47 +300,35 @@ pub fn render_project(
     diagnostics.extend(validate_profile(&profile, doc));
 
     // 2. 解析 codegen/code/* 用户代码文件并抽取可连线函数
-    let mut code_headers = Vec::new();
-    let mut code_sources = Vec::new();
-    let mut all_code_functions: Vec<CodeFunctionInfo> = Vec::new();
-
-    for (rel_path, content) in &bundle.code_files {
-        let norm_content = normalize_lf(content);
-        let parsed = parse_c_file(rel_path, &norm_content, &prefix);
-        diagnostics.extend(parsed.diagnostics);
-        all_code_functions.extend(parsed.functions);
-        if rel_path.ends_with(".h") || rel_path.ends_with(".hpp") {
-            code_headers.push(CodeFileItem {
-                path: rel_path.clone(),
-                content: norm_content,
-            });
-        } else {
-            code_sources.push(CodeFileItem {
-                path: rel_path.clone(),
-                content: norm_content,
-            });
+    diagnostics.extend(validate_code_paths(&bundle.code_files));
+    let mut all_code_functions = BTreeMap::new();
+    for (path, content) in &bundle.code_files {
+        if path.ends_with(".c") {
+            let parsed = parse_c_file(path, content, &prefix);
+            diagnostics.extend(parsed.diagnostics);
+            all_code_functions.insert(path.clone(), parsed.functions);
         }
     }
 
     // 3. 构建画面、图元与按组分包表
-    let selected_frames = select_frames(doc, &profile, options.frames_override.as_deref());
+    let selected_frames = select_frames(doc, &profile);
     let text_encoding = match profile.text_encoding {
         ProfileTextEncoding::Utf8 => TextEncoding::Utf8,
         ProfileTextEncoding::Utf16le => TextEncoding::Utf16Le,
     };
 
-    let mut used_frame_enums = HashSet::new();
-    let mut used_graphic_enums = HashSet::new();
+    let mut used_frame_enums = HashSet::from(["COUNT".to_owned()]);
+    let mut used_graphic_enums = HashSet::from(["COUNT".to_owned()]);
     let mut frame_items = Vec::new();
     let mut graphic_items = Vec::new();
     let mut text_items = Vec::new();
     let mut pack_items = Vec::new();
 
-    // graphic.id -> (index, enum_name)
-    let mut graphic_index_map: HashMap<String, usize> = HashMap::new();
+    // 图元 ID 仅在所属画面内唯一。
     let mut graphic_enum_map: HashMap<String, String> = HashMap::new();
 
     for frame in &selected_frames {
+        let mut graphic_index_map = HashMap::new();
         let f_suffix = allocate_unique_enum_suffix(&frame.name, &frame.id, &mut used_frame_enums);
         let f_enum = format!("{prefix_upper}_FRAME_{f_suffix}");
 
@@ -407,8 +361,18 @@ pub fn render_project(
             );
             let g_enum = format!("{prefix_upper}_G_{g_suffix}");
 
-            graphic_index_map.insert(g.id().to_string(), g_idx);
-            graphic_enum_map.insert(g.id().to_string(), g_enum.clone());
+            graphic_index_map.insert(g.id(), g_idx);
+            let target_key = format!("{}:{}", frame.id, g.id());
+            if graphic_enum_map
+                .insert(target_key.clone(), g_enum.clone())
+                .is_some()
+            {
+                diagnostics.push(Diagnostic::error(
+                    "FLOW_UNKNOWN_SINK_TARGET",
+                    &target_key,
+                    "画面与图元 ID 不能唯一定位目标",
+                ));
+            }
 
             let layer = g.layer();
             if layer < 10 {
@@ -433,7 +397,14 @@ pub fn render_project(
             let grp_idx = (*group_idx_map.get(g.group_id()).unwrap_or(&0)).min(255) as u8;
             graphic_items.push(GraphicRenderItem {
                 enum_name: g_enum,
-                figure_name: g.figure_name().to_string(),
+                source_label: comment_text(&format!(
+                    "{} / {} · {} ({})",
+                    frame.name,
+                    g.display_name(),
+                    g.var_key().unwrap_or_else(|| g.figure_name()),
+                    g.figure_name(),
+                )),
+                figure_name: comment_text(g.figure_name()),
                 kind: kind.to_string(),
                 kind_code,
                 group_index: grp_idx,
@@ -488,6 +459,7 @@ pub fn render_project(
 
         frame_items.push(FrameRenderItem {
             enum_name: f_enum,
+            source_label: comment_text(&frame.name),
             pack_offset,
             pack_count: pack_items.len() - pack_offset,
             graphic_offset,
@@ -512,456 +484,9 @@ pub fn render_project(
         })
         .unwrap_or(0);
 
-    // 4. 收集 C / C++ 符号垫片与 include
-    let mut c_includes = BTreeSet::new();
-    let mut c_decls = Vec::new();
-    let mut cpp_includes = BTreeSet::new();
-    let mut cpp_decls = Vec::new();
-    let mut cpp_shims = Vec::new();
-    let mut cpp_extern_decls = Vec::new();
-    let mut symbol_getter_map: HashMap<String, (FlowValueType, String)> = HashMap::new();
-
-    // 用户符号目录
-    for sym in &profile.symbols {
-        register_symbol_include(
-            &sym.target_ref,
-            &mut c_includes,
-            &mut c_decls,
-            &mut cpp_includes,
-            &mut cpp_decls,
-        );
-        let getter = match sym.target_ref.lang {
-            SymbolLang::C => format!("({})", format_symbol_expr(&sym.target_ref, &[])),
-            SymbolLang::Cpp => {
-                let c_fn = format!("{prefix}__sym_{}", sym.id);
-                let ret_t = sym.value_type.c_type(&prefix);
-                let sig = format!("{ret_t} {c_fn}(void)");
-                cpp_extern_decls.push(format!("{sig};"));
-                let expr = format_symbol_expr(&sym.target_ref, &[]);
-                cpp_shims.push(CppShimItem {
-                    signature: sig,
-                    body: format!("return static_cast<{ret_t}>({expr});"),
-                });
-                format!("{c_fn}()")
-            }
-        };
-        symbol_getter_map.insert(sym.id.clone(), (sym.value_type, getter));
-    }
-
-    let mut robot_id_c_expr = "0u".to_string();
-    let mut online_c_expr = "1".to_string();
-    let mut has_online = false;
-    let mut now_ms_c_expr = "0u".to_string();
-    let mut has_now_ms = false;
-    let mut port_ready_c_expr = "1".to_string();
-    let mut has_port_ready = false;
-    let mut lock_stmt = String::new();
-    let mut has_lock = false;
-    let mut unlock_stmt = String::new();
-    let mut has_unlock = false;
-    let mut send_c_call = "0".to_string();
-    let mut send_ok_c_expr = "ret == len".to_string();
-    let mut write_c_call = "0".to_string();
-    let mut has_custom_crc8 = false;
-    let mut crc8_c_call = String::new();
-    let mut has_custom_crc16 = false;
-    let mut crc16_c_call = String::new();
-    let mut has_custom_seq = false;
-    let mut seq_c_expr = String::new();
-
-    if profile.mode == CodegenMode::Mapping {
-        if let Some(rid) = &profile.runtime.robot_id
-            && !rid.is_empty()
-        {
-            register_symbol_include(
-                rid,
-                &mut c_includes,
-                &mut c_decls,
-                &mut cpp_includes,
-                &mut cpp_decls,
-            );
-            robot_id_c_expr = match rid.lang {
-                SymbolLang::C => format_symbol_expr(rid, &[]),
-                SymbolLang::Cpp => {
-                    let fn_name = format!("{prefix}__bind_robot_id");
-                    let sig = format!("uint16_t {fn_name}(void)");
-                    cpp_extern_decls.push(format!("{sig};"));
-                    cpp_shims.push(CppShimItem {
-                        signature: sig,
-                        body: format!("return static_cast<uint16_t>({});", format_symbol_expr(rid, &[])),
-                    });
-                    format!("{fn_name}()")
-                }
-            };
-        }
-
-        if let Some(online) = &profile.runtime.online
-            && !online.is_empty()
-        {
-            has_online = true;
-            register_symbol_include(
-                online,
-                &mut c_includes,
-                &mut c_decls,
-                &mut cpp_includes,
-                &mut cpp_decls,
-            );
-            online_c_expr = match online.lang {
-                SymbolLang::C => format_symbol_expr(online, &[]),
-                SymbolLang::Cpp => {
-                    let fn_name = format!("{prefix}__bind_online");
-                    let sig = format!("int {fn_name}(void)");
-                    cpp_extern_decls.push(format!("{sig};"));
-                    cpp_shims.push(CppShimItem {
-                        signature: sig,
-                        body: format!("return ({}) ? 1 : 0;", format_symbol_expr(online, &[])),
-                    });
-                    format!("{fn_name}()")
-                }
-            };
-        }
-
-        if let Some(now_ms) = &profile.runtime.now_ms
-            && !now_ms.is_empty()
-        {
-            has_now_ms = true;
-            register_symbol_include(
-                now_ms,
-                &mut c_includes,
-                &mut c_decls,
-                &mut cpp_includes,
-                &mut cpp_decls,
-            );
-            now_ms_c_expr = match now_ms.lang {
-                SymbolLang::C => format_symbol_expr(now_ms, &[]),
-                SymbolLang::Cpp => {
-                    let fn_name = format!("{prefix}__bind_now_ms");
-                    let sig = format!("uint32_t {fn_name}(void)");
-                    cpp_extern_decls.push(format!("{sig};"));
-                    cpp_shims.push(CppShimItem {
-                        signature: sig,
-                        body: format!("return static_cast<uint32_t>({});", format_symbol_expr(now_ms, &[])),
-                    });
-                    format!("{fn_name}()")
-                }
-            };
-        }
-
-        if let Some(pr) = &profile.runtime.port_ready
-            && !pr.is_empty()
-        {
-            has_port_ready = true;
-            register_symbol_include(
-                pr,
-                &mut c_includes,
-                &mut c_decls,
-                &mut cpp_includes,
-                &mut cpp_decls,
-            );
-            port_ready_c_expr = match pr.lang {
-                SymbolLang::C => format_symbol_expr(pr, &[]),
-                SymbolLang::Cpp => {
-                    let fn_name = format!("{prefix}__bind_port_ready");
-                    let sig = format!("int {fn_name}(void)");
-                    cpp_extern_decls.push(format!("{sig};"));
-                    cpp_shims.push(CppShimItem {
-                        signature: sig,
-                        body: format!("return ({}) ? 1 : 0;", format_symbol_expr(pr, &[])),
-                    });
-                    format!("{fn_name}()")
-                }
-            };
-        }
-
-        if let Some(lk) = &profile.runtime.lock
-            && !lk.is_empty()
-        {
-            has_lock = true;
-            register_symbol_include(
-                lk,
-                &mut c_includes,
-                &mut c_decls,
-                &mut cpp_includes,
-                &mut cpp_decls,
-            );
-            lock_stmt = match lk.lang {
-                SymbolLang::C => format!("{};", format_symbol_expr(lk, &[])),
-                SymbolLang::Cpp => {
-                    let fn_name = format!("{prefix}__bind_lock");
-                    let sig = format!("void {fn_name}(void)");
-                    cpp_extern_decls.push(format!("{sig};"));
-                    cpp_shims.push(CppShimItem {
-                        signature: sig,
-                        body: format!("{};", format_symbol_expr(lk, &[])),
-                    });
-                    format!("{fn_name}();")
-                }
-            };
-        }
-
-        if let Some(ulk) = &profile.runtime.unlock
-            && !ulk.is_empty()
-        {
-            has_unlock = true;
-            register_symbol_include(
-                ulk,
-                &mut c_includes,
-                &mut c_decls,
-                &mut cpp_includes,
-                &mut cpp_decls,
-            );
-            unlock_stmt = match ulk.lang {
-                SymbolLang::C => format!("{};", format_symbol_expr(ulk, &[])),
-                SymbolLang::Cpp => {
-                    let fn_name = format!("{prefix}__bind_unlock");
-                    let sig = format!("void {fn_name}(void)");
-                    cpp_extern_decls.push(format!("{sig};"));
-                    cpp_shims.push(CppShimItem {
-                        signature: sig,
-                        body: format!("{};", format_symbol_expr(ulk, &[])),
-                    });
-                    format!("{fn_name}();")
-                }
-            };
-        }
-
-        match profile.transport.kind {
-            TransportKind::Payload => {
-                if let Some(send) = &profile.transport.send
-                    && !send.is_empty()
-                {
-                    register_symbol_include(
-                        send,
-                        &mut c_includes,
-                        &mut c_decls,
-                        &mut cpp_includes,
-                        &mut cpp_decls,
-                    );
-                    send_c_call = match send.lang {
-                        SymbolLang::C => format!(
-                            "(size_t)({})",
-                            format_symbol_expr(
-                                send,
-                                &[("cmd_id", "cmd_id"), ("data", "data"), ("len", "len")]
-                            )
-                        ),
-                        SymbolLang::Cpp => {
-                            let fn_name = format!("{prefix}__bind_send");
-                            let sig = format!(
-                                "size_t {fn_name}(uint16_t cmd_id, const uint8_t* data, size_t len)"
-                            );
-                            cpp_extern_decls.push(format!("{sig};"));
-                            cpp_shims.push(CppShimItem {
-                                signature: sig,
-                                body: format!(
-                                    "return static_cast<size_t>({});",
-                                    format_symbol_expr(
-                                        send,
-                                        &[("cmd_id", "cmd_id"), ("data", "data"), ("len", "len")]
-                                    )
-                                ),
-                            });
-                            format!("{fn_name}(cmd_id, data, len)")
-                        }
-                    };
-                }
-                if let Some(ok) = &profile.transport.send_ok
-                    && !ok.trim().is_empty()
-                {
-                    send_ok_c_expr = ok
-                        .replace("{ret}", "ret")
-                        .replace("{len}", "len");
-                }
-            }
-            TransportKind::Frame => {
-                if let Some(write) = &profile.transport.write
-                    && !write.is_empty()
-                {
-                    register_symbol_include(
-                        write,
-                        &mut c_includes,
-                        &mut c_decls,
-                        &mut cpp_includes,
-                        &mut cpp_decls,
-                    );
-                    write_c_call = match write.lang {
-                        SymbolLang::C => format!(
-                            "(size_t)({})",
-                            format_symbol_expr(write, &[("buf", "buf"), ("len", "len")])
-                        ),
-                        SymbolLang::Cpp => {
-                            let fn_name = format!("{prefix}__bind_write");
-                            let sig =
-                                format!("size_t {fn_name}(const uint8_t* buf, size_t len)");
-                            cpp_extern_decls.push(format!("{sig};"));
-                            cpp_shims.push(CppShimItem {
-                                signature: sig,
-                                body: format!(
-                                    "return static_cast<size_t>({});",
-                                    format_symbol_expr(write, &[("buf", "buf"), ("len", "len")])
-                                ),
-                            });
-                            format!("{fn_name}(buf, len)")
-                        }
-                    };
-                }
-                if let ModeOrRef::Ref(r) = &profile.transport.crc8 {
-                    has_custom_crc8 = true;
-                    register_symbol_include(
-                        r,
-                        &mut c_includes,
-                        &mut c_decls,
-                        &mut cpp_includes,
-                        &mut cpp_decls,
-                    );
-                    crc8_c_call = match r.lang {
-                        SymbolLang::C => format_symbol_expr(r, &[("buf", "buf"), ("len", "len")]),
-                        SymbolLang::Cpp => {
-                            let fn_name = format!("{prefix}__bind_crc8");
-                            let sig = format!("void {fn_name}(uint8_t* buf, size_t len)");
-                            cpp_extern_decls.push(format!("{sig};"));
-                            cpp_shims.push(CppShimItem {
-                                signature: sig,
-                                body: format!(
-                                    "{};",
-                                    format_symbol_expr(r, &[("buf", "buf"), ("len", "len")])
-                                ),
-                            });
-                            format!("{fn_name}(buf, len)")
-                        }
-                    };
-                }
-                if let ModeOrRef::Ref(r) = &profile.transport.crc16 {
-                    has_custom_crc16 = true;
-                    register_symbol_include(
-                        r,
-                        &mut c_includes,
-                        &mut c_decls,
-                        &mut cpp_includes,
-                        &mut cpp_decls,
-                    );
-                    crc16_c_call = match r.lang {
-                        SymbolLang::C => format_symbol_expr(r, &[("buf", "buf"), ("len", "len")]),
-                        SymbolLang::Cpp => {
-                            let fn_name = format!("{prefix}__bind_crc16");
-                            let sig = format!("void {fn_name}(uint8_t* buf, size_t len)");
-                            cpp_extern_decls.push(format!("{sig};"));
-                            cpp_shims.push(CppShimItem {
-                                signature: sig,
-                                body: format!(
-                                    "{};",
-                                    format_symbol_expr(r, &[("buf", "buf"), ("len", "len")])
-                                ),
-                            });
-                            format!("{fn_name}(buf, len)")
-                        }
-                    };
-                }
-                if let ModeOrRef::Ref(r) = &profile.transport.seq {
-                    has_custom_seq = true;
-                    register_symbol_include(
-                        r,
-                        &mut c_includes,
-                        &mut c_decls,
-                        &mut cpp_includes,
-                        &mut cpp_decls,
-                    );
-                    seq_c_expr = match r.lang {
-                        SymbolLang::C => format_symbol_expr(r, &[]),
-                        SymbolLang::Cpp => {
-                            let fn_name = format!("{prefix}__bind_next_seq");
-                            let sig = format!("uint8_t {fn_name}(void)");
-                            cpp_extern_decls.push(format!("{sig};"));
-                            cpp_shims.push(CppShimItem {
-                                signature: sig,
-                                body: format!(
-                                    "return static_cast<uint8_t>({});",
-                                    format_symbol_expr(r, &[])
-                                ),
-                            });
-                            format!("{fn_name}()")
-                        }
-                    };
-                }
-            }
-        }
-    }
-
-    // 5. 简单 [[bind]] 编译
-    let mut simple_binds = Vec::new();
-    for (idx, b) in profile.bind.iter().enumerate() {
-        let Some((g, field)) = resolve_graphic_target(doc, &b.target) else {
-            continue;
-        };
-        let Some(g_enum) = graphic_enum_map.get(g.id()) else {
-            continue;
-        };
-        register_symbol_include(
-            &b.source,
-            &mut c_includes,
-            &mut c_decls,
-            &mut cpp_includes,
-            &mut cpp_decls,
-        );
-        let read_expr = match b.source.lang {
-            SymbolLang::C => format_symbol_expr(&b.source, &[]),
-            SymbolLang::Cpp => {
-                let fn_name = format!("{prefix}__bind_val_{idx}");
-                let ret_t = match field {
-                    "color" => format!("{prefix}_color_t"),
-                    "percent" => "float".to_string(),
-                    "value" if matches!(g, MkuiGraphic::Float { .. }) => "float".to_string(),
-                    "text" => "const char*".to_string(),
-                    "visible" => "int".to_string(),
-                    _ => "int32_t".to_string(),
-                };
-                let sig = format!("{ret_t} {fn_name}(void)");
-                cpp_extern_decls.push(format!("{sig};"));
-                cpp_shims.push(CppShimItem {
-                    signature: sig,
-                    body: format!("return static_cast<{ret_t}>({});", format_symbol_expr(&b.source, &[])),
-                });
-                format!("{fn_name}()")
-            }
-        };
-        let setter_call = emit_setter_call(&prefix, g_enum, g, field, &read_expr);
-        simple_binds.push(SimpleBindItem {
-            period_ms: b.period_ms.unwrap_or(0),
-            setter_call,
-        });
-    }
-
-    // 6. [[api]] 编译
-    let mut api_endpoints = Vec::new();
-    for ep in &profile.api {
-        let Some((g, field)) = resolve_graphic_target(doc, &ep.target) else {
-            continue;
-        };
-        let Some(g_enum) = graphic_enum_map.get(g.id()) else {
-            continue;
-        };
-        let (c_param_sig, body_call) = match ep.value_type {
-            FlowValueType::Text => (
-                "const char* utf8, size_t len".to_string(),
-                format!("return {prefix}__set_text({g_enum}, utf8, len);"),
-            ),
-            other => (
-                format!("{} value", other.c_type(&prefix)),
-                format!(
-                    "return {}",
-                    emit_setter_call(&prefix, g_enum, g, field, "value")
-                ),
-            ),
-        };
-        api_endpoints.push(ApiEndpointItem {
-            name: ep.name.clone(),
-            group: ep.group.clone(),
-            c_param_sig,
-            body_call,
-        });
-    }
-
-    // 7. 编译全部 [flows.*]
+    // 4. 业务图只登记实际用到的函数；参数错误与配置错误一次返回。
+    let mut bindings = Bindings::default();
+    let symbol_getter_map = bindings.business_symbols(&profile);
     let compiled_flows = compile_flows(
         &profile,
         doc,
@@ -970,23 +495,75 @@ pub fn render_project(
         &symbol_getter_map,
     );
     diagnostics.extend(compiled_flows.diagnostics);
+    if diagnostics.iter().any(Diagnostic::is_error) {
+        return Ok(blocked_project(prefix, diagnostics));
+    }
+    bindings.declare_code_functions(&profile, &all_code_functions);
+    bindings.runtime_calls(&profile);
+
+    // 5. 直接绑定保留独立周期，不复制到业务图。
+    let mut simple_binds = Vec::new();
+    for (idx, b) in profile.bind.iter().enumerate() {
+        let (frame, g, field) = resolve_graphic_target_in_frames(doc, &profile.frames, &b.target)
+            .expect("validated direct binding");
+        let g_enum = &graphic_enum_map[&format!("{}:{}", frame.id, g.id())];
+        let ret = field_expected_type(field, g);
+        let read_expr = bindings.read_value(
+            &b.source,
+            &format!("{prefix}__bind_val_{idx}"),
+            &ret.c_type(&prefix),
+        );
+        let period_ms = b.period_ms.unwrap_or(0);
+        let indent = if period_ms > 0 { 12 } else { 8 };
+        simple_binds.push(SimpleBindItem {
+            period_ms,
+            setter_call: setter_call(&prefix, g_enum, g, field, &read_expr, "", indent),
+        });
+    }
+
+    // 6. [[api]] 编译
+    let mut api_endpoints = Vec::new();
+    for ep in &profile.api {
+        let (frame, g, field) = resolve_graphic_target_in_frames(doc, &profile.frames, &ep.target)
+            .expect("validated API binding");
+        let g_enum = &graphic_enum_map[&format!("{}:{}", frame.id, g.id())];
+        let head = format!("int {prefix}_{}", ep.name);
+        let (c_param_sig, body_call) = match ep.value_type {
+            FlowValueType::Text => (
+                format_params(&head, &["const char* utf8".into(), "size_t len".into()]),
+                call_statement(
+                    &format!("return {prefix}__set_text"),
+                    &[g_enum.as_str(), "utf8", "len"],
+                    4,
+                ),
+            ),
+            other => (
+                format_params(&head, &[format!("{} value", other.c_type(&prefix))]),
+                setter_call(&prefix, g_enum, g, field, "value", "return ", 4),
+            ),
+        };
+        api_endpoints.push(ApiEndpointItem {
+            public: ep.public,
+            name: ep.name.clone(),
+            group: comment_text(&ep.group),
+            c_param_sig,
+            body_call,
+        });
+    }
 
     let api_flow_fns: Vec<ApiFlowFnItem> = compiled_flows
         .api_functions
         .into_iter()
         .map(|f| {
-            let c_param_sig = if f.params.is_empty() {
-                "void".to_string()
-            } else {
-                f.params
-                    .iter()
-                    .map(|(n, t)| format!("{} {n}", t.c_type(&prefix)))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            };
+            let params: Vec<_> = f
+                .params
+                .iter()
+                .map(|(n, t)| format!("{} {n}", t.c_type(&prefix)))
+                .collect();
+            let c_param_sig = format_params(&format!("int {prefix}_{}", f.name), &params);
             ApiFlowFnItem {
                 name: f.name,
-                group: f.group,
+                group: comment_text(&f.group),
                 public: f.public,
                 c_param_sig,
                 body_lines: f.body_lines,
@@ -995,10 +572,12 @@ pub fn render_project(
         .collect();
 
     // 8. MiniJinja 渲染
-    let templates = load_effective_templates(&bundle.lib_overrides, options.base_lib_dir.as_deref())?;
+    let templates =
+        load_effective_templates(&bundle.lib_overrides, options.base_lib_dir.as_deref())?;
     let mut env = Environment::new();
-    for (name, body) in &templates {
-        env.add_template_owned(name.clone(), body.clone())?;
+    env.set_trim_blocks(true);
+    for (name, body) in templates {
+        env.add_template_owned(name, body)?;
     }
 
     let fig_array_len = graphic_items.len().max(1);
@@ -1008,14 +587,13 @@ pub fn render_project(
 
     let ctx = context! {
         cli_version => env!("CARGO_PKG_VERSION"),
-        mkui_name => if options.mkui_name.is_empty() { "design.mkui" } else { options.mkui_name.as_str() },
+        mkui_name => comment_text(if options.mkui_name.is_empty() { "design.mkui" } else { &options.mkui_name }),
         prefix => prefix,
         prefix_upper => prefix_upper,
-        cpp_wrapper => profile.cpp_wrapper,
         is_api_mode => profile.mode == CodegenMode::Api,
         is_payload_mode => profile.transport.kind == TransportKind::Payload,
         is_frame_mode => profile.transport.kind == TransportKind::Frame,
-        max_frame => profile.transport.max_frame.max(120),
+        max_frame => profile.transport.max_frame,
         min_interval_ms => profile.runtime.min_interval_ms,
         clear_layers_int => if profile.runtime.clear_layers_on_start { 1 } else { 0 },
         custom_hooks => profile.custom_hooks,
@@ -1034,56 +612,41 @@ pub fn render_project(
         graphics => graphic_items,
         text_items => text_items,
         packs => pack_items,
-        c_includes => c_includes.into_iter().collect::<Vec<_>>(),
-        c_decls => c_decls,
-        cpp_includes => cpp_includes.into_iter().collect::<Vec<_>>(),
-        cpp_decls => cpp_decls,
-        cpp_extern_decls => cpp_extern_decls,
-        cpp_shims => cpp_shims,
-        has_cpp_bindings => !cpp_shims.is_empty(),
-        code_headers => code_headers,
-        code_sources => code_sources,
-        flow_static_decls => compiled_flows.static_decls,
+        bindings => bindings,
+        rt => bindings.runtime,
+        has_now_ms => bindings.runtime.contains_key("now_ms"),
+        has_custom_crc8 => bindings.runtime.contains_key("crc8"),
+        has_custom_crc16 => bindings.runtime.contains_key("crc16"),
+        has_custom_seq => bindings.runtime.contains_key("next_seq"),
         mapping_flow_lines => compiled_flows.mapping_sync_lines,
         simple_binds => simple_binds,
         api_endpoints => api_endpoints,
         api_flow_fns => api_flow_fns,
-        robot_id_c_expr => robot_id_c_expr,
-        has_online => has_online,
-        online_c_expr => online_c_expr,
-        has_now_ms => has_now_ms,
-        now_ms_c_expr => now_ms_c_expr,
-        has_port_ready => has_port_ready,
-        port_ready_c_expr => port_ready_c_expr,
-        has_lock => has_lock,
-        lock_stmt => lock_stmt,
-        has_unlock => has_unlock,
-        unlock_stmt => unlock_stmt,
-        send_c_call => send_c_call,
-        send_ok_c_expr => send_ok_c_expr,
-        write_c_call => write_c_call,
-        has_custom_crc8 => has_custom_crc8,
-        crc8_c_call => crc8_c_call,
-        has_custom_crc16 => has_custom_crc16,
-        crc16_c_call => crc16_c_call,
-        has_custom_seq => has_custom_seq,
-        seq_c_expr => seq_c_expr,
     };
 
     let mut files = BTreeMap::new();
-    let mappings = [
+    let mut mappings = vec![
         (format!("include/{prefix}.h"), "public_header.h.j2"),
-        (format!("include/{prefix}.hpp"), "cpp_wrapper.hpp.j2"),
-        (format!("{prefix}_layout.h"), "layout.h.j2"),
-        (format!("{prefix}_layout.c"), "layout.c.j2"),
-        (format!("{prefix}_runtime.c"), "runtime.c.j2"),
-        (format!("{prefix}_gen.c"), "gen.c.j2"),
-        (format!("{prefix}_bind.cpp"), "bind.cpp.j2"),
+        (format!("src/core/{prefix}_layout.h"), "layout.h.j2"),
+        (format!("src/core/{prefix}_layout.c"), "layout.c.j2"),
+        (format!("src/core/{prefix}_runtime.c"), "runtime.c.j2"),
+        (format!("src/integration/{prefix}_gen.c"), "gen.c.j2"),
     ];
-
+    if profile.cpp_wrapper {
+        mappings.push((format!("include/{prefix}.hpp"), "cpp_wrapper.hpp.j2"));
+    }
+    if bindings.has_cpp() {
+        mappings.push((format!("src/integration/{prefix}_bind.cpp"), "bind.cpp.j2"));
+    }
     for (out_rel, tpl_name) in mappings {
         let rendered = env.get_template(tpl_name)?.render(&ctx)?;
-        files.insert(out_rel, normalize_lf(&rendered));
+        files.insert(out_rel, ensure_trailing_lf(normalize_lf(&rendered)));
+    }
+    for (path, content) in &bundle.code_files {
+        files.insert(
+            format!("code/{path}"),
+            ensure_trailing_lf(normalize_lf(content)),
+        );
     }
 
     let output_list: Vec<String> = files.keys().cloned().collect();
@@ -1093,7 +656,7 @@ pub fn render_project(
         &effective_profile_str,
         &bundle.code_files,
         &bundle.lib_overrides,
-        options.frames_override.as_deref().unwrap_or(&profile.frames),
+        &profile.frames,
     );
     let stamp_rel_path = format!("{prefix}.stamp");
 
@@ -1120,8 +683,12 @@ pub fn scaffold_custom_dir(
     } else {
         profile_text.to_string()
     };
-    let profile: CodegenProfile = toml::from_str(&effective_profile_str)?;
+    let profile = parse_profile_toml(&effective_profile_str)
+        .map_err(|d| AppError::Profile(d.format_cli("profile.toml")))?;
     let prefix = profile.prefix;
+    if !is_valid_prefix(&prefix) {
+        return Err(AppError::Profile(format!("无效的生成符号前缀：{prefix}")));
+    }
 
     let templates = load_effective_templates(&bundle.lib_overrides, base_lib_dir)?;
     let mut env = Environment::new();
@@ -1133,12 +700,16 @@ pub fn scaffold_custom_dir(
         .get_template("custom_scaffold.c.j2")?
         .render(context! { prefix => prefix })?;
 
+    super::write::reject_link(custom_dir)?;
     fs::create_dir_all(custom_dir)?;
     let dest = custom_dir.join(format!("{prefix}_custom.c"));
-    if dest.exists() {
-        return Ok((dest, false));
-    }
-    write_if_changed(&dest, &rendered)?;
+    use std::io::Write;
+    let mut file = match fs::File::create_new(&dest) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => return Ok((dest, false)),
+        Err(err) => return Err(err.into()),
+    };
+    file.write_all(ensure_trailing_lf(normalize_lf(&rendered)).as_bytes())?;
     Ok((dest, true))
 }
 
@@ -1148,6 +719,9 @@ pub fn write_generated_to_dir(
     out_dir: &Path,
     stamp_path: Option<&Path>,
 ) -> AppResult<Vec<PathBuf>> {
+    if let Some(d) = generated.diagnostics.iter().find(|d| d.is_error()) {
+        return Err(AppError::Codegen(d.format_cli("profile.toml")));
+    }
     let stamp_pair = stamp_path.map(|p| (p, generated.input_hash.as_str()));
     sync_output_dir(out_dir, &generated.files, stamp_pair)
 }
@@ -1241,13 +815,10 @@ mod tests {
                     },
                     FlowNode {
                         id: "col".into(),
-                        kind: "threshold_color".into(),
-                        node_ref: None,
+                        kind: "code_fn".into(),
+                        node_ref: Some("battery_color".into()),
                         label: None,
-                        params: serde_json::json!({
-                            "steps": [[0.8, "green"], [0.2, "orange"]],
-                            "else": "pink"
-                        }),
+                        params: serde_json::json!({"file": "logic/power.c"}),
                         position: None,
                     },
                     FlowNode {
@@ -1255,7 +826,9 @@ mod tests {
                         kind: "graphic_sink".into(),
                         node_ref: Some("battery.bar.percent".into()),
                         label: None,
-                        params: serde_json::json!({}),
+                        params: serde_json::json!({
+                            "frameId": "f1", "graphicId": "bar1", "field": "percent"
+                        }),
                         position: None,
                     },
                     FlowNode {
@@ -1263,21 +836,44 @@ mod tests {
                         kind: "graphic_sink".into(),
                         node_ref: Some("battery.bar.color".into()),
                         label: None,
-                        params: serde_json::json!({}),
+                        params: serde_json::json!({
+                            "frameId": "f1", "graphicId": "bar1", "field": "color"
+                        }),
                         position: None,
                     },
                 ],
                 edges: vec![
-                    FlowEdge { id: None, from: "entry.arg0".into(), to: "sink_bar.in".into() },
-                    FlowEdge { id: None, from: "entry.arg0".into(), to: "col.in".into() },
-                    FlowEdge { id: None, from: "col.out".into(), to: "sink_col.in".into() },
+                    FlowEdge {
+                        id: None,
+                        from: "entry.pct".into(),
+                        to: "sink_bar.in".into(),
+                    },
+                    FlowEdge {
+                        id: None,
+                        from: "entry.pct".into(),
+                        to: "col.percent".into(),
+                    },
+                    FlowEdge {
+                        id: None,
+                        from: "col.out".into(),
+                        to: "sink_col.in".into(),
+                    },
                 ],
                 layout: BTreeMap::new(),
             },
         );
+        let code = r#"#include "mk_hud.h"
+// 电量颜色
+mk_hud_color_t battery_color(float percent) {
+    return percent > 0.5f ? MK_HUD_COLOR_GREEN : MK_HUD_COLOR_PINK;
+}
+const char* unused_label(void) { return "a\nb"; }"#;
         let bundle = CodegenBundle {
             profile_toml: toml::to_string(&profile).unwrap(),
-            code_files: BTreeMap::new(),
+            code_files: BTreeMap::from([
+                ("logic/power.c".into(), code.replace('\n', "\r\n")),
+                ("logic/power.h".into(), "#pragma once".into()),
+            ]),
             lib_overrides: BTreeMap::new(),
         };
         let opts = GenerateOptions {
@@ -1289,7 +885,194 @@ mod tests {
         let gen2 = render_project(&doc, &bundle, &opts).unwrap();
         assert_eq!(gen1.files, gen2.files);
         assert_eq!(gen1.input_hash, gen2.input_hash);
-        assert!(gen1.diagnostics.iter().all(|d| !d.is_error()));
-        assert!(gen1.files["include/mk_hud.h"].contains("mk_hud_update_battery"));
+        assert!(
+            gen1.diagnostics.iter().all(|d| !d.is_error()),
+            "{:?}",
+            gen1.diagnostics
+        );
+        assert!(gen1.files["include/mk_hud.h"].contains("mk_hud_update_battery(float pct)"));
+        assert!(!gen1.files.contains_key("include/mk_hud.hpp"));
+        assert!(!gen1.files.contains_key("src/integration/mk_hud_bind.cpp"));
+        assert_eq!(gen1.files["code/logic/power.c"], format!("{code}\n"));
+        assert_eq!(gen1.files["code/logic/power.h"], "#pragma once\n");
+        let generated = &gen1.files["src/integration/mk_hud_gen.c"];
+        assert_eq!(
+            generated
+                .matches("extern mk_hud_color_t battery_color(float percent);")
+                .count(),
+            1
+        );
+        assert!(!generated.contains("unused_label"));
+        assert!(!generated.contains("MK_HUD_COLOR_PINK"));
+        let runtime = &gen1.files["src/core/mk_hud_runtime.c"];
+        assert!(
+            !runtime.contains("frame_buf")
+                && !runtime.contains("g_seq")
+                && !runtime.contains("CRC8_TAB")
+        );
+        let dir = tempfile::tempdir().unwrap();
+        write_generated_to_dir(&gen1, dir.path(), None).unwrap();
+        for (name, text) in &gen1.files {
+            assert!(text.ends_with('\n') && !text.contains('\r'), "{name}");
+            assert_eq!(fs::read(dir.path().join(name)).unwrap(), text.as_bytes());
+        }
+        let filtered = render_project(
+            &doc,
+            &bundle,
+            &GenerateOptions {
+                frames_override: Some(vec!["outside".into()]),
+                ..opts
+            },
+        )
+        .unwrap();
+        assert!(filtered.files.is_empty());
+        assert!(
+            filtered
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "FLOW_UNKNOWN_SINK_TARGET")
+        );
+    }
+
+    #[test]
+    fn comments_and_layout_rows_preserve_long_text_and_unique_enum_names() {
+        let mut doc = sample_doc();
+        let frame = &mut doc.frames[0];
+        frame.name = "界面\n*/ 主页".into();
+        for index in 0..23 {
+            frame.graphics.push(MkuiGraphic::Text {
+                id: format!("txt_{index}"),
+                figure_name: format!("T{index:02}"),
+                display_name: "文本".into(),
+                var_key: Some(if index == 0 {
+                    "count".into()
+                } else {
+                    format!("t_{index}")
+                }),
+                group_id: "g1".into(),
+                layer: 2,
+                color: 3,
+                line_width: 1,
+                dynamic: true,
+                visible: true,
+                locked: false,
+                x: 10,
+                y: 10,
+                font_size: 12,
+                text: "123456789012345678901234567890".into(),
+            });
+        }
+        let project =
+            render_project(&doc, &CodegenBundle::default(), &GenerateOptions::default()).unwrap();
+        assert!(
+            project.diagnostics.iter().all(|d| !d.is_error()),
+            "{:?}",
+            project.diagnostics
+        );
+        let header = &project.files["include/mk_hud.h"];
+        assert!(header.contains("/* 界面 * / 主页 / 电容条 · battery.bar (BAR) */"));
+        assert_eq!(header.matches("MK_HUD_G_COUNT =").count(), 1);
+        assert!(header.contains("MK_HUD_G_COUNT_"));
+        let layout = &project.files["src/core/mk_hud_layout.c"];
+        let kinds = layout
+            .split("mk_hud_fig_kind[25] = {\n")
+            .nth(1)
+            .unwrap()
+            .split("};")
+            .next()
+            .unwrap();
+        assert_eq!(
+            kinds
+                .lines()
+                .map(|s| s.matches("u,").count())
+                .collect::<Vec<_>>(),
+            [12, 12, 1]
+        );
+        let bytes = layout
+            .split("mk_hud_text_init[23][30] = {")
+            .nth(1)
+            .unwrap()
+            .split("};")
+            .next()
+            .unwrap();
+        assert_eq!(bytes.matches("0x").count(), 23 * 30);
+        assert!(bytes.lines().all(|s| s.matches("0x").count() <= 15));
+    }
+
+    #[test]
+    fn cpp_counting_bridge_converts_once_and_preserves_argument_order() {
+        let bundle = CodegenBundle {
+            profile_toml: r#"schema = 2
+mode = "mapping"
+cpp_wrapper = true
+[[symbols]]
+id = "unused"
+type = "float"
+ref = {lang = "cpp", include = "unused.hpp", call = {callee = "Read", args = []}}
+[runtime]
+robot_id = {lang = "cpp", include = "board.hpp", call = {callee = "::board::Id", args = []}}
+[transport]
+kind = "payload"
+[transport.send]
+lang = "cpp"
+include = "board.hpp"
+[transport.send.call]
+callee = "::board::link->Transmit"
+result = "payload_plus_9"
+args = [
+    {name = "n", type = "size_t", source = "len"},
+    {name = "cmd", type = "uint16_t", source = "cmd_id"},
+    {name = "payload", type = "const void*", source = "data"}
+]
+"#
+            .into(),
+            ..Default::default()
+        };
+        let project = render_project(&sample_doc(), &bundle, &GenerateOptions::default()).unwrap();
+        assert!(
+            project.diagnostics.iter().all(|d| !d.is_error()),
+            "{:?}",
+            project.diagnostics
+        );
+        assert!(project.files.contains_key("include/mk_hud.hpp"));
+        let bridge = &project.files["src/integration/mk_hud_bind.cpp"];
+        assert!(!bridge.contains("unused.hpp"));
+        assert_eq!(bridge.matches("#include \"board.hpp\"").count(), 1);
+        assert_eq!(bridge.matches("Transmit(").count(), 1);
+        let compact = bridge.split_whitespace().collect::<String>();
+        assert!(compact.contains("Transmit(len,cmd_id,static_cast<constvoid*>(data))"));
+        assert!(bridge.contains("ret == (int64_t)len + 9"));
+        let integration = &project.files["src/integration/mk_hud_gen.c"];
+        assert!(integration.contains("return mk_hud__bind_send(cmd_id, data, len);"));
+        assert!(!integration.contains("ret =="));
+    }
+
+    #[test]
+    fn blocked_inputs_never_replace_an_existing_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let sentinel = dir.path().join("old.c");
+        fs::write(&sentinel, "saved").unwrap();
+        for (toml, path, expected) in [
+            ("schema = 42", "a.c", "PROFILE_UNSUPPORTED_SCHEMA"),
+            ("schema = [", "a.c", "PROFILE_TOML_SYNTAX"),
+            ("schema = 2", "../x.c", "PROFILE_INVALID_CODE_PATH"),
+            ("schema = 2", "/x.c", "PROFILE_INVALID_CODE_PATH"),
+            ("schema = 2", "A.c", "PROFILE_INVALID_CODE_PATH"),
+        ] {
+            let bundle = CodegenBundle {
+                profile_toml: toml.into(),
+                code_files: BTreeMap::from([
+                    ("a.c".into(), String::new()),
+                    (path.into(), String::new()),
+                ]),
+                ..Default::default()
+            };
+            let result =
+                render_project(&sample_doc(), &bundle, &GenerateOptions::default()).unwrap();
+            assert!(result.files.is_empty() && result.output_list.is_empty());
+            assert!(result.diagnostics.iter().any(|d| d.code == expected));
+            assert!(write_generated_to_dir(&result, dir.path(), None).is_err());
+            assert_eq!(fs::read_to_string(&sentinel).unwrap(), "saved");
+        }
     }
 }
