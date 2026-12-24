@@ -31,7 +31,6 @@ pub fn run() {
             codegen_cmd::codegen_validate_profile,
             codegen_cmd::codegen_preview,
             codegen_cmd::codegen_parse_codefile,
-            codegen_cmd::codegen_upsert_code_node,
             codegen_cmd::codegen_export_cmake,
             codegen_cmd::codegen_export_sources,
         ])
