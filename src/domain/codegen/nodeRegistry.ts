@@ -1,250 +1,113 @@
-import type { CodeFunctionInfo, FlowEdge, FlowGraph, FlowNode, FlowValueType } from "./types";
-
-/**
- * React Flow 节点目录、端口类型颜色与前端即时拓扑/类型校验
- */
+import type {
+  CodeFunctionInfo,
+  FlowEdge,
+  FlowGraph,
+  FlowNode,
+  FlowValueType,
+  ParsedCodeFile,
+  SymbolDecl,
+} from "./types";
 
 export interface FlowPortMeta {
   id: string;
   label: string;
-  type: FlowValueType | "any";
+  type: FlowValueType;
 }
 
-export interface FlowNodeTemplate {
-  kind: string;
-  category: "source" | "transform" | "sink" | "code";
-  title: string;
-  subtitle: string;
-  defaultParams: Record<string, unknown>;
+export interface NodePorts {
+  inputs: FlowPortMeta[];
+  outputs: FlowPortMeta[];
 }
 
-export const PORT_TYPE_COLORS: Record<FlowValueType | "any", string> = {
+export interface NodePortOptions {
+  symbols?: SymbolDecl[];
+  codeFunctions?: Record<string, CodeFunctionInfo>;
+  targetTypes?: Record<string, FlowValueType>;
+}
+
+export const PORT_TYPE_COLORS: Record<FlowValueType, string> = {
   int32: "#38bdf8",
   float: "#22c55e",
   bool: "#f59e0b",
   color: "#c084fc",
   text: "#f472b6",
-  any: "#94a3b8",
 };
 
-export const TRANSFORM_NODE_TEMPLATES: readonly FlowNodeTemplate[] = [
-  {
-    kind: "scale_offset",
-    category: "transform",
-    title: "缩放偏移",
-    subtitle: "x * k + b",
-    defaultParams: { k: 1.0, b: 0.0 },
-  },
-  {
-    kind: "clamp",
-    category: "transform",
-    title: "范围限幅",
-    subtitle: "clamp(x, lo, hi)",
-    defaultParams: { lo: 0.0, hi: 1.0 },
-  },
-  {
-    kind: "remap",
-    category: "transform",
-    title: "区间线性映射",
-    subtitle: "[in_min..in_max] → [out_min..out_max]",
-    defaultParams: { in_min: 0, in_max: 100, out_min: 0, out_max: 1 },
-  },
-  {
-    kind: "threshold_color",
-    category: "transform",
-    title: "阈值变色",
-    subtitle: "按分段阈值输出协议 9 色",
-    defaultParams: {
-      steps: [
-        [0.8, "green"],
-        [0.2, "orange"],
-      ],
-      else: "pink",
-    },
-  },
-  {
-    kind: "round_int",
-    category: "transform",
-    title: "浮点取整",
-    subtitle: "float → int32",
-    defaultParams: {},
-  },
-  {
-    kind: "compare",
-    category: "transform",
-    title: "数值比较",
-    subtitle: "a > b → bool",
-    defaultParams: { op: "gt" },
-  },
-  {
-    kind: "logic",
-    category: "transform",
-    title: "布尔逻辑",
-    subtitle: "and / or / not",
-    defaultParams: { op: "and" },
-  },
-  {
-    kind: "mux",
-    category: "transform",
-    title: "条件选择 (Mux)",
-    subtitle: "cond ? a : b",
-    defaultParams: {},
-  },
-  {
-    kind: "edge",
-    category: "transform",
-    title: "边沿检测",
-    subtitle: "rising / falling",
-    defaultParams: { mode: "rising" },
-  },
-  {
-    kind: "text_select",
-    category: "transform",
-    title: "状态查表文本",
-    subtitle: "int → text",
-    defaultParams: { cases: ["STOP", "READY", "ACTIVE"], default: "UNKNOWN" },
-  },
-];
-
-export function isPortTypeCompatible(
-  source: FlowValueType | "any",
-  target: FlowValueType | "any",
-): boolean {
-  if (source === "any" || target === "any") return true;
-  if (source === target) return true;
-  return source === "int32" && target === "float";
+export function isFlowValueType(value: unknown): value is FlowValueType {
+  return typeof value === "string" && Object.prototype.hasOwnProperty.call(PORT_TYPE_COLORS, value);
 }
 
+export function isPortTypeCompatible(source: FlowValueType, target: FlowValueType): boolean {
+  return source === target || (source === "int32" && target === "float");
+}
+
+/** 以文件和函数名共同定位，重名的外链定义由预检报错，不取最后一个覆盖。 */
+export function indexCodeFunctions(parsedFiles: Record<string, ParsedCodeFile>): Record<string, CodeFunctionInfo> {
+  const index: Record<string, CodeFunctionInfo> = {};
+  for (const file of Object.values(parsedFiles)) {
+    for (const fn of file.functions) index[JSON.stringify([file.path, fn.name])] ??= fn;
+  }
+  return index;
+}
+
+function namedPorts(args: unknown): FlowPortMeta[] {
+  if (!Array.isArray(args)) return [];
+  const ports: FlowPortMeta[] = [];
+  for (const arg of args) {
+    if (typeof arg?.name === "string" && arg.name && isFlowValueType(arg.type)) {
+      ports.push({ id: arg.name, label: arg.name, type: arg.type });
+    }
+  }
+  return ports;
+}
+
+/** 签名唯一决定端口。失效引用不猜类型、参数序号或备用目标。 */
 export function getNodePorts(
   node: FlowNode,
-  opts?: {
-    symbolTypes?: Record<string, FlowValueType>;
-    codeFunctions?: Record<string, CodeFunctionInfo>;
-    targetTypes?: Record<string, FlowValueType>;
-  },
-): { inputs: FlowPortMeta[]; outputs: FlowPortMeta[] } {
+  opts?: NodePortOptions,
+): NodePorts {
+  const inputs: FlowPortMeta[] = [];
+  const outputs: FlowPortMeta[] = [];
   switch (node.kind) {
-    case "symbol_source": {
-      const symId = (node.ref ?? "").replace(/^symbol:/, "");
-      const t = opts?.symbolTypes?.[symId] ?? "float";
-      return {
-        inputs: [],
-        outputs: [{ id: "out", label: symId || "符号值", type: t }],
-      };
+    case "symbol_source":
+    case "external_fn": {
+      const symbol = opts?.symbols?.find((s) => node.ref === `symbol:${s.id}`);
+      if (!symbol || Boolean(symbol.ref.call) !== (node.kind === "external_fn")) break;
+      outputs.push({ id: "out", label: symbol.label || symbol.id, type: symbol.type });
+      return { inputs: namedPorts(symbol.ref.call?.args), outputs };
     }
-    case "api_entry": {
-      const args = Array.isArray(node.params.args)
-        ? (node.params.args as Array<{ name?: string; type?: FlowValueType }>)
-        : [];
-      return {
-        inputs: [],
-        outputs: args.map((a, idx) => ({
-          id: `arg${idx}`,
-          label: `${a.name || `arg${idx}`} (${a.type || "float"})`,
-          type: a.type || "float",
-        })),
-      };
-    }
-    case "const": {
-      const t = (node.params.type as FlowValueType | undefined) ?? "float";
-      return { inputs: [], outputs: [{ id: "out", label: "常量", type: t }] };
-    }
-    case "session_state": {
-      const isRid = node.ref === "robot_id";
-      return {
-        inputs: [],
-        outputs: [{ id: "out", label: isRid ? "robot_id" : "is_ready", type: isRid ? "int32" : "bool" }],
-      };
-    }
-    case "scale_offset":
-    case "clamp":
-    case "remap":
-      return {
-        inputs: [{ id: "in", label: "in", type: "float" }],
-        outputs: [{ id: "out", label: "out", type: "float" }],
-      };
-    case "threshold_color":
-      return {
-        inputs: [{ id: "in", label: "数值", type: "float" }],
-        outputs: [{ id: "out", label: "颜色", type: "color" }],
-      };
-    case "round_int":
-      return {
-        inputs: [{ id: "in", label: "float", type: "float" }],
-        outputs: [{ id: "out", label: "int32", type: "int32" }],
-      };
-    case "compare":
-      return {
-        inputs: [
-          { id: "a", label: "a", type: "float" },
-          { id: "b", label: "b", type: "float" },
-        ],
-        outputs: [{ id: "out", label: "bool", type: "bool" }],
-      };
-    case "logic": {
-      const op = String(node.params.op ?? "and");
-      return {
-        inputs:
-          op === "not"
-            ? [{ id: "a", label: "a", type: "bool" }]
-            : [
-                { id: "a", label: "a", type: "bool" },
-                { id: "b", label: "b", type: "bool" },
-              ],
-        outputs: [{ id: "out", label: "bool", type: "bool" }],
-      };
-    }
-    case "mux":
-      return {
-        inputs: [
-          { id: "cond", label: "cond", type: "bool" },
-          { id: "a", label: "真分支 a", type: "any" },
-          { id: "b", label: "假分支 b", type: "any" },
-        ],
-        outputs: [{ id: "out", label: "out", type: "any" }],
-      };
-    case "edge":
-      return {
-        inputs: [{ id: "in", label: "bool", type: "bool" }],
-        outputs: [{ id: "out", label: "脉冲", type: "bool" }],
-      };
-    case "text_select":
-      return {
-        inputs: [{ id: "in", label: "索引", type: "int32" }],
-        outputs: [{ id: "out", label: "文本", type: "text" }],
-      };
-    case "code_fn": {
-      const fnName = node.ref ?? "";
-      const fnInfo = opts?.codeFunctions?.[fnName];
-      if (!fnInfo) {
-        return {
-          inputs: [{ id: "p0", label: "缺失函数", type: "any" }],
-          outputs: [{ id: "out", label: "out", type: "any" }],
-        };
+    case "api_entry":
+      return { inputs, outputs: namedPorts(node.params.args) };
+    case "const":
+      if (isFlowValueType(node.params.type)) {
+        outputs.push({ id: "out", label: "常量", type: node.params.type });
       }
-      return {
-        inputs: fnInfo.params.map((p, idx) => ({
-          id: p.name || `p${idx}`,
-          label: p.name,
-          type: p.portType ?? "any",
-        })),
-        outputs: [{ id: "out", label: fnInfo.returnType, type: fnInfo.portReturn ?? "any" }],
-      };
+      break;
+    case "session_state":
+      if (node.ref === "robot_id" || node.ref === "is_ready") {
+        outputs.push({ id: "out", label: node.ref, type: node.ref === "robot_id" ? "int32" : "bool" });
+      }
+      break;
+    case "code_fn": {
+      const fn = opts?.codeFunctions?.[JSON.stringify([node.params.file, node.ref])];
+      if (!fn?.wireable || !fn.portReturn) break;
+      for (const p of fn.params) {
+        if (p.name && p.portType) inputs.push({ id: p.name, label: p.name, type: p.portType });
+      }
+      outputs.push({ id: "out", label: fn.returnType, type: fn.portReturn });
+      break;
     }
     case "graphic_sink": {
-      const target = node.ref ?? "";
-      const t = opts?.targetTypes?.[target] ?? "any";
-      return {
-        inputs: [{ id: "in", label: target || "目标字段", type: t }],
-        outputs: [],
-      };
+      const { frameId, graphicId, field } = node.params;
+      const type = opts?.targetTypes?.[JSON.stringify([frameId, graphicId, field])];
+      if (type) inputs.push({ id: "in", label: node.ref || String(field), type });
+      break;
     }
-    default:
-      return { inputs: [{ id: "in", label: "in", type: "any" }], outputs: [{ id: "out", label: "out", type: "any" }] };
   }
+  return { inputs, outputs };
 }
 
-/** 检测新连线是否会成环（Kahn / BFS 可达性） */
+/** 若终点已可达起点，再连这条边就会成环。 */
 export function wouldCreateCycle(graph: FlowGraph, fromNode: string, toNode: string): boolean {
   if (fromNode === toNode) return true;
   const adj = new Map<string, string[]>();
@@ -255,16 +118,11 @@ export function wouldCreateCycle(graph: FlowGraph, fromNode: string, toNode: str
     if (list) list.push(dst);
     else adj.set(src, [dst]);
   }
-  const visited = new Set<string>([toNode]);
-  const queue = [toNode];
-  while (queue.length > 0) {
-    const cur = queue.shift()!;
-    if (cur === fromNode) return true;
-    for (const next of adj.get(cur) ?? []) {
-      if (!visited.has(next)) {
-        visited.add(next);
-        queue.push(next);
-      }
+  const reachable = new Set([toNode]);
+  for (const id of reachable) {
+    for (const next of adj.get(id) ?? []) {
+      if (next === fromNode) return true;
+      reachable.add(next);
     }
   }
   return false;
@@ -273,28 +131,89 @@ export function wouldCreateCycle(graph: FlowGraph, fromNode: string, toNode: str
 export function validateFlowEdgeCandidate(
   graph: FlowGraph,
   edge: FlowEdge,
-  opts?: Parameters<typeof getNodePorts>[1],
+  opts?: NodePortOptions,
 ): { valid: boolean; reason?: string } {
-  const [srcNodeId, srcPortId = "out"] = edge.from.split(".");
-  const [dstNodeId, dstPortId = "in"] = edge.to.split(".");
-  const srcNode = graph.nodes.find((n) => n.id === srcNodeId);
-  const dstNode = graph.nodes.find((n) => n.id === dstNodeId);
-  if (!srcNode || !dstNode) {
-    return { valid: false, reason: "找不到起止节点" };
+  const [srcId, srcPort, extraFrom] = edge.from.split(".");
+  const [dstId, dstPort, extraTo] = edge.to.split(".");
+  if (!srcId || !dstId || !srcPort || !dstPort || extraFrom != null || extraTo != null) {
+    return { valid: false, reason: "端口必须为 节点ID.端口名" };
   }
-  if (wouldCreateCycle(graph, srcNodeId, dstNodeId)) {
-    return { valid: false, reason: "连线会形成环路（节点图必须为 DAG）" };
+  const src = graph.nodes.find((n) => n.id === srcId);
+  const dst = graph.nodes.find((n) => n.id === dstId);
+  if (!src || !dst) return { valid: false, reason: "找不到起止节点" };
+  if (graph.edges.some((e) => e.to === edge.to)) {
+    return { valid: false, reason: `输入 ${edge.to} 只能有一个来源` };
   }
-  const srcPort = getNodePorts(srcNode, opts).outputs.find((p) => p.id === srcPortId);
-  const dstPort = getNodePorts(dstNode, opts).inputs.find((p) => p.id === dstPortId);
-  if (!srcPort || !dstPort) {
-    return { valid: false, reason: "端口不存在" };
-  }
-  if (!isPortTypeCompatible(srcPort.type, dstPort.type)) {
-    return {
-      valid: false,
-      reason: `类型不匹配：${srcPort.type} 不能直接连接到 ${dstPort.type}`,
-    };
+  if (wouldCreateCycle(graph, srcId, dstId)) return { valid: false, reason: "连线会形成环路" };
+  const output = getNodePorts(src, opts).outputs.find((p) => p.id === srcPort);
+  const input = getNodePorts(dst, opts).inputs.find((p) => p.id === dstPort);
+  if (!output || !input) return { valid: false, reason: "端口不存在或方向错误" };
+  if (!isPortTypeCompatible(output.type, input.type)) {
+    return { valid: false, reason: `类型不匹配：${output.type} 不能直接连接到 ${input.type}` };
   }
   return { valid: true };
+}
+
+/** 参数表和画布共用的原子换源；校验失败时调用者仍持有完整原图。 */
+export function setInputSource(graph: FlowGraph, to: string, from: string | null, opts?: NodePortOptions): FlowGraph {
+  const prev = graph.edges.find((edge) => edge.to === to);
+  if (!prev && from === null) return graph;
+  if (prev?.from === from && !graph.edges.some((edge) => edge !== prev && edge.to === to)) return graph;
+  const next = { ...graph, edges: graph.edges.filter((edge) => edge.to !== to) };
+  if (from !== null) {
+    const edge = { from, to };
+    const check = validateFlowEdgeCandidate(next, edge, opts);
+    if (!check.valid) throw new Error(check.reason);
+    next.edges.push(edge);
+  }
+  return next;
+}
+
+/** 按名称保留同型端口。只有明确的手动改名才允许改写端点。 */
+export function reconcileNodePorts(
+  graph: FlowGraph,
+  next: FlowNode,
+  before: NodePortOptions,
+  after: NodePortOptions,
+  renames?: Record<string, string>,
+): FlowGraph {
+  const index = graph.nodes.findIndex((n) => n.id === next.id);
+  if (index < 0) throw new Error(`节点 ${next.id} 不存在`);
+  const prev = graph.nodes[index];
+  const oldPorts = getNodePorts(prev, before);
+  const newPorts = getNodePorts(next, after);
+  const prefix = `${next.id}.`;
+  function endpoint(value: string, side: "inputs" | "outputs"): string | null {
+    if (!value.startsWith(prefix)) return value;
+    const name = value.slice(prefix.length);
+    const isArg = side === "inputs" || next.kind === "api_entry";
+    const renamed = isArg && renames && Object.prototype.hasOwnProperty.call(renames, name) ? renames[name] : name;
+    const oldPort = oldPorts[side].find((p) => p.id === name);
+    const port = newPorts[side].find((p) => p.id === renamed);
+    if (!port || oldPort?.type !== port.type) return null;
+    return renamed === name ? value : `${prefix}${renamed}`;
+  }
+  let edges: FlowEdge[] | undefined;
+  graph.edges.forEach((edge, i) => {
+    const from = endpoint(edge.from, "outputs");
+    const to = endpoint(edge.to, "inputs");
+    if (edge.from === from && edge.to === to) edges?.push(edge);
+    else {
+      edges ??= graph.edges.slice(0, i);
+      if (from && to) edges.push({ ...edge, from, to });
+    }
+  });
+  if (prev === next && !edges) return graph;
+  const nodes = prev === next ? graph.nodes : graph.nodes.slice();
+  if (prev !== next) nodes[index] = next;
+  return { ...graph, nodes, edges: edges ?? graph.edges };
+}
+
+export function replaceFlowNode(
+  graph: FlowGraph,
+  next: FlowNode,
+  opts: NodePortOptions,
+  renames?: Record<string, string>,
+): FlowGraph {
+  return reconcileNodePorts(graph, next, opts, opts, renames);
 }
