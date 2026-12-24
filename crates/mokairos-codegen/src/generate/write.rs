@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 use crate::archive::pack::normalize_lf;
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 
 /// 对单个文件内容计算确定性 SHA256
 pub fn compute_bundle_hash(
@@ -45,8 +45,13 @@ pub fn compute_bundle_hash(
 
 /// 原子写入文本（仅当内容变化时写盘，否则保留原 mtime 以避免下游重编译）
 pub fn write_if_changed(target: &Path, content: &str) -> AppResult<bool> {
-    let normalized = ensure_trailing_lf(&normalize_lf(content));
-    let bytes = normalized.as_bytes();
+    let normalized;
+    let bytes = if content.ends_with('\n') && !content.contains("\r\n") {
+        content.as_bytes()
+    } else {
+        normalized = ensure_trailing_lf(normalize_lf(content));
+        normalized.as_bytes()
+    };
     if let Ok(existing) = fs::read(target)
         && existing == bytes
     {
@@ -58,16 +63,15 @@ pub fn write_if_changed(target: &Path, content: &str) -> AppResult<bool> {
 
 /// 始终更新 stamp 文件（写入输入哈希并刷新 mtime，使 Ninja/Make 二次构建保持 no-op）
 pub fn write_stamp_file(target: &Path, stamp_content: &str) -> AppResult<()> {
-    let normalized = ensure_trailing_lf(&normalize_lf(stamp_content));
+    let normalized = ensure_trailing_lf(normalize_lf(stamp_content));
     atomic_write_file(target, normalized.as_bytes())
 }
 
-fn ensure_trailing_lf(s: &str) -> String {
-    if s.ends_with('\n') {
-        s.to_string()
-    } else {
-        format!("{s}\n")
+pub(super) fn ensure_trailing_lf(mut text: String) -> String {
+    if !text.ends_with('\n') {
+        text.push('\n');
     }
+    text
 }
 
 fn atomic_write_file(target: &Path, bytes: &[u8]) -> AppResult<()> {
@@ -80,15 +84,20 @@ fn atomic_write_file(target: &Path, bytes: &[u8]) -> AppResult<()> {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("generated.txt");
-    let tmp = target.with_file_name(format!(".{file_name}.{}.tmp", uuid::Uuid::new_v4().simple()));
+    let tmp = target.with_file_name(format!(
+        ".{file_name}.{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
     {
         let mut f = File::create(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
     }
     if target.exists() {
-        let bak =
-            target.with_file_name(format!(".{file_name}.{}.bak", uuid::Uuid::new_v4().simple()));
+        let bak = target.with_file_name(format!(
+            ".{file_name}.{}.bak",
+            uuid::Uuid::new_v4().simple()
+        ));
         fs::rename(target, &bak)?;
         match fs::rename(&tmp, target) {
             Ok(()) => {
@@ -107,12 +116,47 @@ fn atomic_write_file(target: &Path, bytes: &[u8]) -> AppResult<()> {
     Ok(())
 }
 
+// Do not follow a stale symlink (or Windows junction) into a different project.
+fn is_link(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    metadata.is_symlink()
+}
+
+pub(super) fn reject_link(path: &Path) -> AppResult<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if is_link(&meta) => Err(AppError::SecurityViolation(format!(
+            "生成路径不能经过链接：{}",
+            path.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// 将生成文件集合写入目标目录，并清理清单外孤儿文件（保留可选 stamp）
 pub fn sync_output_dir(
     out_dir: &Path,
     files: &BTreeMap<String, String>,
     stamp_file: Option<(&Path, &str)>,
 ) -> AppResult<Vec<PathBuf>> {
+    reject_link(out_dir)?;
+    for rel in files.keys() {
+        let mut path = out_dir.to_path_buf();
+        for part in Path::new(rel).components() {
+            if !matches!(part, std::path::Component::Normal(_)) {
+                return Err(AppError::SecurityViolation(format!("无效生成路径：{rel}")));
+            }
+            path.push(part);
+            reject_link(&path)?;
+        }
+    }
     fs::create_dir_all(out_dir)?;
     let mut written = Vec::new();
     let mut keep_rel: BTreeSet<String> = files.keys().cloned().collect();
@@ -146,7 +190,11 @@ fn cleanup_orphans(root: &Path, dir: &Path, keep_rel: &BTreeSet<String>) -> AppR
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
-        if path.is_dir() {
+        let meta = fs::symlink_metadata(&path)?;
+        if is_link(&meta) {
+            continue;
+        }
+        if meta.is_dir() {
             cleanup_orphans(root, &path, keep_rel)?;
             if fs::read_dir(&path)?.next().is_none() {
                 let _ = fs::remove_dir(&path);
