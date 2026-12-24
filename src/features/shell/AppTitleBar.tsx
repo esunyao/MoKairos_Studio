@@ -81,7 +81,7 @@ export function AppTitleBar() {
         elastic={false}
         lightweight
         className="h-full w-full border-b border-gray-800/20"
-        contentClassName="flex h-full w-full items-center justify-between px-3"
+        contentClassName="flex h-full w-full items-center justify-between gap-2 whitespace-nowrap px-3"
       >
         {/* 左侧：品牌 + 带守卫的返回大厅 + 工程/画面选择 */}
       <div className="flex min-w-0 items-center gap-2">
@@ -94,7 +94,7 @@ export function AppTitleBar() {
           <span className="flex h-6 w-6 items-center justify-center rounded-[6px] bg-[var(--mk-accent-primary)] text-xs font-bold text-[var(--mk-accent-on-primary)]">
             M
           </span>
-          <span className="hidden text-xs font-semibold tracking-tight text-[var(--mk-text-primary)] sm:inline">
+          <span className={cn("hidden text-xs font-semibold tracking-tight text-[var(--mk-text-primary)]", view === "launchpad" ? "sm:inline" : "xl:inline")}>
             MoKairos Studio
           </span>
         </button>
@@ -126,7 +126,7 @@ export function AppTitleBar() {
             </div>
 
             {doc.frames.length > 0 && (
-              <div className="hidden w-36 md:block">
+              <div className="hidden w-36 min-w-0 md:block">
                 <SimpleSelect
                   value={doc.activeFrameId}
                   onValueChange={setActiveFrame}
