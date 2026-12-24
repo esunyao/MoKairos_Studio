@@ -4,6 +4,8 @@
 
 ## 模块清单
 
+- **[codegen/](../domain/codegen/)**：配置 v2 序列化、结构化调用、文件限定的函数签名、按名连接的强类型参数与浏览器预检。以桌面端 Rust 诊断和实际生成的公开头为准。
+
 - **[protocol/constants.ts](../domain/protocol/constants.ts)**：`1920×1080` 画布尺寸、8 类图元枚举、9 色协议只读常量、位域限值、2027 兵种 ID 与选手端 ID 推导表。
 - **[protocol/types.ts](../domain/protocol/types.ts)**：`MkuiDocument`、`MkuiFrame`、`MkuiGroup`、`MkuiGraphic`（8 种判别联合，含 `varKey`）、`MkuiManifest`、`VersionIndex`、`PreflightIssue` 等核心类型。
 - **[protocol/geometry.ts](../domain/protocol/geometry.ts)**：RM 左下角原点 ↔ Konva 左上角原点双向转换、12 点钟顺时针圆弧角与椭圆弧反算、`normalizeGraphic` 整数钳制、包围盒与平移。

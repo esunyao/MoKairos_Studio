@@ -21,6 +21,6 @@
 - **[editor/](../features/editor/)**：远左工具条、左侧图层/画面/底图面板、单 Shape 高性能点阵 `CanvasStage`（8 类图元渲染与自定义右键）、右侧动态属性检查器与多选对齐浮条。
 - **[version-control/](../features/version-control/)**：玻璃侧滑版本抽屉（提交快照、时间线、结构化 Diff 对比、带备份保护回滚、导出历史 `.mkui`）。
 - **[simulator/](../features/simulator/)**：只读模拟画布、动态变量遥测驱动与实时 `0x0301` CRC16 协议帧检视抽屉。
-- **[export-mock/](../features/export-mock/)**：真实协议预检与 `.mkui`/`.rmui`/`.json` 导出 + CMake/`UICRM-Embedded` 接入模拟预览。
+- **[codegen/](../features/codegen/)**：配置向导、节点编排共用参数来源；纯代码与基底、打包与导出共用文件树和只读生成物查看器。详见[快速上手](../../doc/codegen.md)。
 
 [返回前端总览](README.md)
