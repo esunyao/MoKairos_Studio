@@ -1,51 +1,42 @@
-import { useCallback } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import { toast } from "@/components/ui/toast";
-import type { CodeNodeUpsertSpec } from "@/domain/codegen/types";
 import { useCodegenStore } from "@/stores/useCodegenStore";
 
-/**
- * 代码文件保存与 React Flow 代码节点双向同步 Hook
- */
+/** 编辑立即写入工程内存；只有重新解析函数目录需要防抖。 */
+export function useCodefileSync(path?: string) {
+  const timer = useRef<number | undefined>(undefined);
+  const refresh = useCallback(async (explicit = false) => {
+    window.clearTimeout(timer.current);
+    timer.current = undefined;
+    if (!path) return;
+    const { codeFiles, refreshCodeFile } = useCodegenStore.getState();
+    const content = codeFiles[path];
+    if (content === undefined) return;
+    try {
+      await refreshCodeFile(path);
+      const state = useCodegenStore.getState();
+      const parsed = state.parsedFiles[path];
+      if (!explicit || state.codeFiles[path] !== content || !parsed) return;
+      toast.success(`已同步 code/${path} 到工程`, {
+        description: `可接线函数 ${parsed.functions.filter((f) => f.wireable).length} 个。保存工程包后写入磁盘。`,
+      });
+    } catch (err) {
+      toast.error(`无法解析 code/${path}`, {
+        description: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }, [path]);
 
-export function useCodefileSync() {
-  const updateCodeFile = useCodegenStore((s) => s.updateCodeFile);
-  const upsertCodeNode = useCodegenStore((s) => s.upsertCodeNode);
+  useEffect(() => () => {
+    if (timer.current !== undefined) void refresh();
+  }, [refresh]);
 
-  const saveAndSyncCodeFile = useCallback(
-    async (path: string, content: string) => {
-      try {
-        await updateCodeFile(path, content, true);
-        const parsed = useCodegenStore.getState().parsedFiles[path];
-        const wireableCount = parsed?.functions.filter((f) => f.wireable).length ?? 0;
-        toast.success(`已保存并同步代码文件 code/${path}`, {
-          description: `识别 ${parsed?.functions.length ?? 0} 个函数（${wireableCount} 个可作为节点连线）`,
-        });
-      } catch (err) {
-        toast.error(`保存 code/${path} 失败`, {
-          description: err instanceof Error ? err.message : String(err),
-        });
-      }
-    },
-    [updateCodeFile],
-  );
+  function edit(content: string) {
+    if (!path) return;
+    void useCodegenStore.getState().updateCodeFile(path, content, false);
+    window.clearTimeout(timer.current);
+    timer.current = window.setTimeout(() => void refresh(), 250);
+  }
 
-  const syncCodeNodeToFile = useCallback(
-    async (spec: CodeNodeUpsertSpec, targetFile = "nodes.c") => {
-      try {
-        const fnInfo = await upsertCodeNode(targetFile, spec);
-        toast.success(`代码节点「${spec.name}」已写入 code/${targetFile}`, {
-          description: "画布节点端口与 C 源码已同步更新",
-        });
-        return fnInfo;
-      } catch (err) {
-        toast.error(`代码节点「${spec.name}」同步失败`, {
-          description: err instanceof Error ? err.message : String(err),
-        });
-        return null;
-      }
-    },
-    [upsertCodeNode],
-  );
-
-  return { saveAndSyncCodeFile, syncCodeNodeToFile };
+  return { edit, saveAndSync: () => void refresh(true) };
 }
