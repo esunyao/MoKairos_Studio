@@ -10,9 +10,22 @@ export type SymbolLang = "c" | "cpp";
 export type ProfileTextEncoding = "utf8" | "utf16le";
 export type FlowValueType = "int32" | "float" | "bool" | "color" | "text";
 
+export interface CallArg {
+  name: string;
+  type: FlowValueType | "uint16_t" | "uint32_t" | "size_t" | "const uint8_t*" | "const void*" | "uint8_t*" | "void*";
+  source?: string;
+}
+
+export interface CallSpec {
+  callee: string;
+  args: CallArg[];
+  result?: "bytes" | "payload_plus_9" | "bool" | "tx";
+}
+
 export interface SymbolRef {
   symbol?: string;
   expr?: string;
+  call?: CallSpec;
   lang: SymbolLang;
   include?: string;
   decl?: string;
@@ -98,6 +111,7 @@ export interface CodegenProfile {
   frames: string[];
   start_frame?: string;
   custom_hooks: boolean;
+  libraries: string[];
   symbols: SymbolDecl[];
   transport: TransportConfig;
   runtime: RuntimeConfig;
@@ -183,18 +197,10 @@ export interface ParsedCodeFile {
   diagnostics: CodegenDiagnostic[];
 }
 
-export interface CodeNodeUpsertSpec {
-  name: string;
-  originalName?: string;
-  returnType: FlowValueType;
-  params: Array<{ name: string; type: FlowValueType }>;
-  docComment?: string;
-  body: string;
-}
-
-export interface CodeNodeUpsertResult {
-  content: string;
-  parsed: ParsedCodeFile;
+export interface CodeFileLocation {
+  group: "code" | "lib" | "preview";
+  path: string;
+  line?: number;
 }
 
 export interface CodegenPreviewResult {
@@ -228,74 +234,43 @@ export interface DynamicTargetOption {
 }
 
 /** 列出当前设计文档中所有可连线的图元字段目标 */
-export function collectGraphicTargetOptions(doc: MkuiDocument): DynamicTargetOption[] {
+export function collectGraphicTargetOptions(doc: MkuiDocument, frames?: string[]): DynamicTargetOption[] {
   const options: DynamicTargetOption[] = [];
+  const selected = frames?.length ? new Set(frames) : null;
   for (const frame of doc.frames) {
+    if (selected && !selected.has(frame.id) && !selected.has(frame.name)) continue;
     for (const g of frame.graphics) {
       const key = g.varKey || g.figureName;
       const baseLabel = `${frame.name} / ${g.displayName} (${key})`;
-      if (g.kind === "line" || g.kind === "rect") {
+      const add = (field: string, label: string, valueType: FlowValueType = "int32") => {
         options.push({
-          target: `${key}.percent`,
-          label: `${baseLabel} · 比例(percent)`,
+          target: `${key}.${field}`,
+          label: `${baseLabel} · ${label} (${field})`,
           frameName: frame.name,
           graphicId: g.id,
           frameId: frame.id,
-          field: "percent",
-          valueType: "float",
+          field,
+          valueType,
         });
+      };
+      if (g.kind === "line" || g.kind === "rect") add("percent", "比例", "float");
+      if (g.kind === "float") add("value", "浮点值", "float");
+      if (g.kind === "int") add("value", "整数值");
+      if (g.kind === "text") add("text", "文本", "text");
+      add("color", "颜色", "color");
+      add("visible", "显隐", "bool");
+      add("x", "横坐标");
+      add("y", "纵坐标");
+      add("width", "线宽");
+      if (g.kind === "line" || g.kind === "rect" || g.kind === "ellipse" || g.kind === "arc") {
+        add("end_x", "终点 X / 横半轴");
+        add("end_y", "终点 Y / 纵半轴");
       }
-      if (g.kind === "float") {
-        options.push({
-          target: `${key}.value`,
-          label: `${baseLabel} · 浮点值(value)`,
-          frameName: frame.name,
-          graphicId: g.id,
-          frameId: frame.id,
-          field: "value",
-          valueType: "float",
-        });
+      if (g.kind === "circle") add("radius", "半径");
+      if (g.kind === "arc") {
+        add("start_angle", "起始角");
+        add("end_angle", "结束角");
       }
-      if (g.kind === "int") {
-        options.push({
-          target: `${key}.value`,
-          label: `${baseLabel} · 整数值(value)`,
-          frameName: frame.name,
-          graphicId: g.id,
-          frameId: frame.id,
-          field: "value",
-          valueType: "int32",
-        });
-      }
-      if (g.kind === "text") {
-        options.push({
-          target: `${key}.text`,
-          label: `${baseLabel} · 文本(text)`,
-          frameName: frame.name,
-          graphicId: g.id,
-          frameId: frame.id,
-          field: "text",
-          valueType: "text",
-        });
-      }
-      options.push({
-        target: `${key}.color`,
-        label: `${baseLabel} · 颜色(color)`,
-        frameName: frame.name,
-        graphicId: g.id,
-        frameId: frame.id,
-        field: "color",
-        valueType: "color",
-      });
-      options.push({
-        target: `${key}.visible`,
-        label: `${baseLabel} · 显隐(visible)`,
-        frameName: frame.name,
-        graphicId: g.id,
-        frameId: frame.id,
-        field: "visible",
-        valueType: "bool",
-      });
     }
   }
   return options;
