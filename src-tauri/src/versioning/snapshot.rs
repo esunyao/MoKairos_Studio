@@ -163,10 +163,16 @@ pub fn export_commit_to_mkui(
         doc_bytes.clone(),
     );
     entries.insert(DESIGN_ENTRY.to_string(), doc_bytes);
-    entries.insert(HISTORY_INDEX_ENTRY.to_string(), rmp_serde::to_vec_named(&index)?);
+    entries.insert(
+        HISTORY_INDEX_ENTRY.to_string(),
+        rmp_serde::to_vec_named(&index)?,
+    );
 
     let manifest = build_manifest(&snapshot_doc, Some(exported_commit_id), 1);
-    entries.insert(MANIFEST_ENTRY.to_string(), serde_json::to_vec_pretty(&manifest)?);
+    entries.insert(
+        MANIFEST_ENTRY.to_string(),
+        serde_json::to_vec_pretty(&manifest)?,
+    );
 
     let zip_bytes = write_zip_entries_to_vec(&entries)?;
     atomic_write_bytes(target_path, &zip_bytes)?;
@@ -253,17 +259,27 @@ mod tests {
         assert!(saved_v1.msgpack_bytes < json_len);
 
         // 提交 v1 快照
-        let idx1 =
-            commit_version_to_archive(&mkui_path, &doc_v1, "初始版本", Some("v1.0".into()), "Esuny")
-                .unwrap();
+        let idx1 = commit_version_to_archive(
+            &mkui_path,
+            &doc_v1,
+            "初始版本",
+            Some("v1.0".into()),
+            "Esuny",
+        )
+        .unwrap();
         assert_eq!(idx1.commits.len(), 1);
         let c1_id = idx1.head_commit_id.clone().unwrap();
 
         // 修改并提交 v2 快照
         let doc_v2 = sample_doc("SPIN: ON");
-        let idx2 =
-            commit_version_to_archive(&mkui_path, &doc_v2, "开启小陀螺状态", Some("v2.0".into()), "Esuny")
-                .unwrap();
+        let idx2 = commit_version_to_archive(
+            &mkui_path,
+            &doc_v2,
+            "开启小陀螺状态",
+            Some("v2.0".into()),
+            "Esuny",
+        )
+        .unwrap();
         assert_eq!(idx2.commits.len(), 2);
 
         // 常规保存不应丢失历史快照
@@ -309,21 +325,28 @@ mod tests {
 
         let doc_v1 = sample_doc("V1");
         let mut bundle = CodegenBundle {
-            profile_toml: "schema = 1\nmode = \"api\"\nprefix = \"mk_hud\"\n".to_string(),
-            code_files: BTreeMap::new(),
+            profile_toml: r#"schema = 2
+mode = "mapping"
+libraries = ["Board::Telemetry", "board_common"]
+[transport]
+send = {lang="cpp", include="vehicle_ui.hpp", call={callee="::vehicle::link->Transmit", args=[{name="cmd",type="uint16_t",source="cmd_id"},{name="payload",type="const void*",source="data"},{name="length",type="size_t",source="len"}], result="payload_plus_9"}}
+[runtime]
+robot_id = {lang="cpp", include="vehicle_ui.hpp", expr="::vehicle::protocol.robot_status.robot_id"}
+"#.to_string(),
+            code_files: BTreeMap::from([
+                ("logic/power.c".into(), "#include \"power.h\"\nfloat scaled(float v, float gain, float offset) { return v * gain + offset; }\n".into()),
+                ("logic/power.h".into(), "float scaled(float v, float gain, float offset);\n".into()),
+            ]),
             lib_overrides: BTreeMap::new(),
         };
-        bundle
-            .code_files
-            .insert("nodes.c".to_string(), "int32_t add_one(int32_t x) { return x + 1; }\n".to_string());
-        bundle
-            .lib_overrides
-            .insert("runtime.c.j2".to_string(), "/* custom runtime */\n".to_string());
+        bundle.lib_overrides.insert(
+            "runtime.c.j2".to_string(),
+            "/* custom runtime */\n".to_string(),
+        );
 
         save_mkui_archive_with_codegen(&mkui_path, &doc_v1, None, Some(&bundle)).unwrap();
-        let idx =
-            commit_version_to_archive(&mkui_path, &doc_v1, "含代码生成配置", None, "Esuny")
-                .unwrap();
+        let idx = commit_version_to_archive(&mkui_path, &doc_v1, "含代码生成配置", None, "Esuny")
+            .unwrap();
         let c1_id = idx.head_commit_id.unwrap();
 
         // 常规保存（不传 codegen）应原样保留 codegen/*
@@ -331,6 +354,23 @@ mod tests {
         save_mkui_archive(&mkui_path, &doc_v2, None).unwrap();
         let opened = open_mkui_archive(&mkui_path).unwrap();
         assert_eq!(opened.codegen, Some(bundle.clone()));
+        let reopened = opened.codegen.unwrap();
+        let profile = mokairos_codegen::profile::prepare_profile(
+            &reopened.profile_toml,
+            &opened.document,
+            &reopened.code_files,
+        )
+        .unwrap();
+        assert_eq!(profile.libraries, ["Board::Telemetry", "board_common"]);
+        let send = profile.transport.send.unwrap().call.unwrap();
+        assert_eq!(
+            send.args
+                .iter()
+                .map(|a| a.source.as_deref().unwrap())
+                .collect::<Vec<_>>(),
+            ["cmd_id", "data", "len"]
+        );
+        assert_eq!(send.result.as_deref(), Some("payload_plus_9"));
 
         // 从历史快照导出也应保留当前工作区的 codegen/*
         let exported_path = dir.path().join("exported.mkui");
@@ -338,5 +378,32 @@ mod tests {
         let exported = open_mkui_archive(&exported_path).unwrap();
         assert_eq!(exported.document, doc_v1);
         assert_eq!(exported.codegen, Some(bundle));
+
+        // 归档写入检验原始 key，不能先去掉绝对路径的斜线再“修复”。
+        let bad = dir.path().join("rejected.mkui");
+        for path in ["../x.c", "/x.c", "C:/x.h", "logic\\x.c", "a//x.c"] {
+            for as_lib in [true, false] {
+                let mut invalid = CodegenBundle::default();
+                let entries = if as_lib {
+                    &mut invalid.lib_overrides
+                } else {
+                    &mut invalid.code_files
+                };
+                entries.insert(path.into(), String::new());
+                assert!(
+                    save_mkui_archive_with_codegen(&bad, &doc_v1, None, Some(&invalid)).is_err()
+                );
+                assert!(!bad.exists());
+            }
+        }
+        let original = CodegenBundle {
+            profile_toml: "# 未识别的版本\r\nschema = 99\r\n".into(),
+            code_files: BTreeMap::from([("旧稿/电量.c".into(), "/* 保留 */\n".into())]),
+            ..Default::default()
+        };
+        save_mkui_archive_with_codegen(&bad, &doc_v1, None, Some(&original)).unwrap();
+        let opened = open_mkui_archive(&bad).unwrap();
+        assert_eq!(opened.codegen, Some(original));
+        assert_eq!(opened.document, doc_v1);
     }
 }
