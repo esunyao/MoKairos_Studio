@@ -43,8 +43,6 @@ if(NOT DEFINED MOKAIROS_UI_CACHE_DIR OR "${MOKAIROS_UI_CACHE_DIR}" STREQUAL "")
     set(MOKAIROS_UI_CACHE_DIR "${_mk_default_cache}" CACHE PATH "mokairos-ui 持久缓存目录")
 endif()
 
-set_property(GLOBAL PROPERTY _MOKAIROS_UI_REGISTERED_TARGETS "")
-
 function(_mokairos_detect_host_asset out_asset out_key out_bin_name)
     string(TOLOWER "${CMAKE_HOST_SYSTEM_PROCESSOR}" _arch)
     if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Windows")
@@ -262,13 +260,9 @@ function(mokairos_add_ui name)
         message(FATAL_ERROR "[MoKairosUI] 找不到 .mkui 文件: ${_mkui_abs}")
     endif()
 
-    get_property(_reg GLOBAL PROPERTY _MOKAIROS_UI_REGISTERED_TARGETS)
-    list(FIND _reg "${name}" _dup_idx)
-    if(_dup_idx GREATER_EQUAL 0)
+    if(TARGET "${name}" OR TARGET "${name}_codegen")
         message(FATAL_ERROR "[MoKairosUI] UI 目标名称 `${name}` 重复注册")
     endif()
-    list(APPEND _reg "${name}")
-    set_property(GLOBAL PROPERTY _MOKAIROS_UI_REGISTERED_TARGETS "${_reg}")
 
     if(NOT "${MK_TARGET}" STREQUAL "" AND NOT TARGET "${MK_TARGET}")
         message(FATAL_ERROR "[MoKairosUI] 目标 TARGET `${MK_TARGET}` 尚未定义，请先创建固件目标再调用 mokairos_add_ui")
@@ -285,8 +279,8 @@ function(mokairos_add_ui name)
     if(NOT _ver_rc EQUAL 0)
         message(FATAL_ERROR "[MoKairosUI] CLI 探针执行失败 (${_ver_rc}): ${_cli}")
     endif()
-    if(NOT _ver_json MATCHES "\"profile_schema\":[ \t]*\\[([0-9, \t]*,)?[ \t]*1([, \t]|\\])")
-        message(FATAL_ERROR "[MoKairosUI] 当前 CLI 不支持 profile schema 1，请升级 mokairos-ui: ${_ver_json}")
+    if(NOT _ver_json MATCHES "\"profile_schema\"[ \t]*:[ \t]*\\[([0-9, \t]*,)?[ \t]*2([, \t]|\\])")
+        message(FATAL_ERROR "[MoKairosUI] 当前 CLI 不支持 profile schema 2，请升级 mokairos-ui: ${_ver_json}")
     endif()
 
     if("${MK_OUTPUT_DIR}" STREQUAL "")
@@ -295,25 +289,24 @@ function(mokairos_add_ui name)
         get_filename_component(_out_dir "${MK_OUTPUT_DIR}" ABSOLUTE)
     endif()
 
-    set(_profile_args "")
+    set(_inputs --mkui "${_mkui_abs}")
     set(_deps "${_mkui_abs}" "${_cli}")
     if(NOT "${MK_PROFILE}" STREQUAL "")
         get_filename_component(_prof_abs "${MK_PROFILE}" ABSOLUTE)
         if(NOT EXISTS "${_prof_abs}")
             message(FATAL_ERROR "[MoKairosUI] 找不到外置 PROFILE 文件: ${_prof_abs}")
         endif()
-        list(APPEND _profile_args --profile "${_prof_abs}")
+        list(APPEND _inputs --profile "${_prof_abs}")
         list(APPEND _deps "${_prof_abs}")
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_prof_abs}")
     endif()
 
-    set(_base_lib_args "")
     if(NOT "${MK_BASE_LIB}" STREQUAL "")
         get_filename_component(_base_abs "${MK_BASE_LIB}" ABSOLUTE)
         if(NOT EXISTS "${_base_abs}")
             message(FATAL_ERROR "[MoKairosUI] 找不到 BASE_LIB 目录: ${_base_abs}")
         endif()
-        list(APPEND _base_lib_args --base-lib "${_base_abs}")
+        list(APPEND _inputs --base-lib "${_base_abs}")
         file(GLOB _base_files "${_base_abs}/*.j2")
         list(APPEND _deps ${_base_files})
         foreach(_bf IN LISTS _base_files)
@@ -321,16 +314,15 @@ function(mokairos_add_ui name)
         endforeach()
     endif()
 
-    set(_frames_args "")
-    if(MK_FRAMES)
+    if(NOT "${MK_FRAMES}" STREQUAL "")
         string(REPLACE ";" "," _frames_csv "${MK_FRAMES}")
-        list(APPEND _frames_args --frames "${_frames_csv}")
+        list(APPEND _inputs --frames "${_frames_csv}")
     endif()
 
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_mkui_abs}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_mkui_abs}" "${_cli}")
 
     execute_process(
-        COMMAND "${_cli}" list-outputs --mkui "${_mkui_abs}" ${_profile_args}
+        COMMAND "${_cli}" list-outputs ${_inputs}
         OUTPUT_VARIABLE _raw_outputs
         ERROR_VARIABLE _list_err
         RESULT_VARIABLE _list_rc
@@ -368,13 +360,7 @@ function(mokairos_add_ui name)
     add_custom_command(
         OUTPUT "${_stamp_rel}"
         BYPRODUCTS ${_gen_files}
-        COMMAND "${_cli}" generate
-            --mkui "${_mkui_abs}"
-            --out "${_out_dir}"
-            --stamp "${_stamp_rel}"
-            ${_profile_args}
-            ${_base_lib_args}
-            ${_frames_args}
+        COMMAND "${_cli}" generate ${_inputs} --out "${_out_dir}" --stamp "${_stamp_rel}"
         DEPENDS ${_deps}
         COMMENT "MoKairos UI: generating ${name} from ${_mkui_abs}"
         VERBATIM
@@ -386,12 +372,12 @@ function(mokairos_add_ui name)
     add_library(${name} INTERFACE)
     add_dependencies(${name} ${name}_codegen)
     target_sources(${name} INTERFACE ${_compile_sources})
-    target_include_directories(${name} INTERFACE "${_out_dir}/include")
+    target_include_directories(${name} INTERFACE "${_out_dir}/include" "${_out_dir}/code")
 
     if(NOT "${MK_CUSTOM_DIR}" STREQUAL "")
         get_filename_component(_custom_abs "${MK_CUSTOM_DIR}" ABSOLUTE)
         execute_process(
-            COMMAND "${_cli}" scaffold --mkui "${_mkui_abs}" --custom-dir "${_custom_abs}" ${_profile_args} ${_base_lib_args}
+            COMMAND "${_cli}" scaffold ${_inputs} --custom-dir "${_custom_abs}"
             RESULT_VARIABLE _scaf_rc
             ERROR_VARIABLE _scaf_err
         )

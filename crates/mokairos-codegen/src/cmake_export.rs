@@ -1,5 +1,7 @@
 //! 渲染 `cmake/MoKairosUI.cmake` 与 CMakeLists 接入片段
 
+use std::fmt::Write;
+
 use minijinja::{Environment, context};
 use serde::{Deserialize, Serialize};
 
@@ -23,7 +25,10 @@ pub struct CmakeExportOptions {
 /// 渲染 `MoKairosUI.cmake` 模块内容
 pub fn render_cmake_module(options: &CmakeExportOptions) -> AppResult<String> {
     let mut env = Environment::new();
-    env.add_template_owned("MoKairosUI.cmake.j2".to_string(), normalize_lf(CMAKE_TEMPLATE))?;
+    env.add_template_owned(
+        "MoKairosUI.cmake.j2".to_string(),
+        normalize_lf(CMAKE_TEMPLATE),
+    )?;
     let rendered = env.get_template("MoKairosUI.cmake.j2")?.render(context! {
         cli_version => env!("CARGO_PKG_VERSION"),
         default_version => options.version.as_deref().unwrap_or(env!("CARGO_PKG_VERSION")),
@@ -38,7 +43,7 @@ pub fn render_cmake_module(options: &CmakeExportOptions) -> AppResult<String> {
 }
 
 /// 生成供用户复制到整车 CMakeLists.txt 的接入片段
-pub fn build_cmake_snippet(mkui_file_name: &str, prefix: &str) -> String {
+pub fn build_cmake_snippet(mkui_file_name: &str, prefix: &str, libraries: &[String]) -> String {
     let clean_mkui = if mkui_file_name.trim().is_empty() {
         "ui/hero.mkui"
     } else {
@@ -49,13 +54,33 @@ pub fn build_cmake_snippet(mkui_file_name: &str, prefix: &str) -> String {
     } else {
         prefix.trim()
     };
-    format!(
-        "# 如需完全离线或使用未发布版本，可在配置阶段传入 -DMOKAIROS_UI_CLI=/path/to/mokairos-ui\n\
-include(${{CMAKE_SOURCE_DIR}}/cmake/MoKairosUI.cmake)\n\n\
-mokairos_add_ui({clean_target}\n\
-    MKUI       \"${{CMAKE_CURRENT_SOURCE_DIR}}/{clean_mkui}\"\n\
-    TARGET     <YOUR_FIRMWARE_TARGET>\n\
-    CUSTOM_DIR \"${{CMAKE_CURRENT_SOURCE_DIR}}/ui/custom\"\n\
-)\n"
-    )
+    let mut snippet = format!(
+        r#"# 如需完全离线或使用未发布版本，可在配置阶段传入 -DMOKAIROS_UI_CLI=/path/to/mokairos-ui
+include("${{CMAKE_SOURCE_DIR}}/cmake/MoKairosUI.cmake")
+
+mokairos_add_ui({clean_target}
+    MKUI       "${{CMAKE_CURRENT_SOURCE_DIR}}/{clean_mkui}"
+    TARGET     <YOUR_FIRMWARE_TARGET>
+    CUSTOM_DIR "${{CMAKE_CURRENT_SOURCE_DIR}}/ui/custom"
+)
+"#
+    );
+    if !libraries.is_empty() {
+        for target in libraries {
+            writeln!(
+                snippet,
+                r#"if(NOT TARGET {target})
+    message(FATAL_ERROR "[MoKairosUI] 缺少 CMake target: {target}")
+endif()"#
+            )
+            .unwrap();
+        }
+        writeln!(
+            snippet,
+            "target_link_libraries({clean_target} INTERFACE {})",
+            libraries.join(" ")
+        )
+        .unwrap();
+    }
+    snippet
 }
