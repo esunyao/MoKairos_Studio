@@ -1,25 +1,20 @@
-# 通用 RM UI 代码生成引擎与双向工作台
+# 从 HUD 设计到第一个头文件
 
-MoKairos Studio 通过独立的 Rust 共享库与 CLI crate（[mokairos-codegen](../crates/mokairos-codegen/doc/README.md)）完成嵌入式 C/C++ 代码生成，使桌面端实时预览与 CMake 构建期生成使用**完全同一套引擎与校验逻辑**。
+在工程中打开「代码生成」。先决定谁调用谁，再决定哪一层封帧。两项互不绑定。
 
-## 核心架构决策
+| 配置向导 | 业务数据怎么进 UI | 宿主任务怎么调 |
+| --- | --- | --- |
+| 公开 API（默认） | 业务主动传参，传入回调表和借用的 `ctx` | `mk_hud_init(&port)` 一次；数据变化时调用自己创建的入口；周期调 `mk_hud_poll(now_ms)` |
+| 映射已有库 | UI 在有效节拍读取宿主已声明的值或调用函数 | 配好发送和机器人 ID 后，`mk_hud_init()` 一次，再周期调 `mk_hud_poll(now_ms)` |
 
-1. **双模式与双通道复用用户上位机**：
-   - **映射驱动 (`mapping`)**：按 `[[symbols]]` 与 `flows.*`（或 `[[bind]]`）周期性读取用户固件现有状态并驱动图元更新，最大程度兼容已有战队框架。
-   - **纯数据接口 (`api`)**：生成强类型 `*_set_<ep>(...)` 与静态常量布局表，由用户代码按需调用并支持一入多汇 DAG 扇出。
-   - **双通信通道**：`payload` 通道直接调用用户已封装的发送函数（如 `::g_referee->Transmit(0x0301, payload, len)`）；`frame` 通道自动完成 SOF/CRC8/Seq/CRC16 整帧封装后交给用户串口 `Write` 与 CRC 实现。
-2. **方案 1 + 方案 3 物理目录隔离**：
-   - `generated/`：100% 机器领地，含静态常量布局（`<prefix>_layout.h` / `<prefix>_layout.c`）、协议帧编码与节流运行时（`<prefix>_runtime.c`）、调度/逻辑实现（`<prefix>_gen.c`）、可选 C++ namespace 桥接垫片（`<prefix>_bind.cpp`）与头文件包装（`<prefix>_cpp.hpp`）。每次生成**全量确定性覆写**，零 `USER CODE` 注释锚点。
-   - `custom/`：100% 人类领地，仅在目标文件不存在时由 Studio 导出或 CLI `scaffold` 生成一次用户钩子骨架，绝不覆盖已有手写代码。
-3. **三套官方开箱预设（轮椅）与三层基底覆写**：
-   - 内置预设：`generic-c`、`uicrm-new`（`UICRM-Embedded` `Esuny/dev/feat-ui` 协议/发送复用）、`uicrm-legacy`（`Write` + 整帧 CRC）。
-   - 三层基底模板合并优先级（由高到低）：CMake/CLI `BASE_LIB` 目录 > `.mkui` 内 `codegen/lib/*.j2` > 官方内置 `templates/official/*.j2`。
+- **已有协议库接收载荷**：交 `0x0301`、含交互头的载荷及字节数。协议库负责外帧。
+- **已有串口接收整帧**：UI 完成外帧，UART 只写字节。不要再送给会封帧的协议函数。
 
-## Studio 工作台 (`src/features/codegen/`)
+## 用三根线接一个电压读数
 
-- **配置向导 (`WizardTab`)**：一键套用官方预设、配置通道/模式/前缀/`clear_layers_on_start`、编辑用户符号与 Runtime `SymbolRef`（C/C++ 表达式 + `include` + `decl`）。
-- **节点编排 (`FlowTab`)**：基于 `@xyflow/react` 的 Dify 式 DAG 节点编辑器，支持来源节点、数值/阈值/文本/Mux 变换节点、C 代码节点与图元目标汇连线及实时环路/端口类型阻断校验。
-- **纯代码与基底 (`CodeTab`)**：完全离线打包的 `monaco-editor`，编辑 `codegen/code/*.c` 后经纯 Rust `codefile` 无损分块解析器自动双向同步到 React Flow 节点端口，并支持复制/覆写官方 `.j2` 基底模板。
-- **打包与导出 (`ExportTab`)**：实时汇总协议预检、配置校验、DAG 与代码诊断并支持点击定位；门禁通过后可打包 `.mkui`、导出 `MoKairosUI.cmake` 或直接导出 C/C++ 源码目录。
+1. **配置向导**：选公开 API，前缀填 `mk_hud`。只用静态画面可以跳过业务图。API 的 `robot_id` 和当前通道的 `send` 或 `write` 必填；`ctx` 指向的实例由宿主保持存活。
+2. **纯代码与基底**：新建 `logic/power.c`，写 `float scaled(float raw, float gain, float offset) { return raw * gain + offset; }`。保存并同步只刷新工程内的函数目录，另存工程才写盘。
+3. **节点编排**：添加入口 `update_battery`，依次声明三个 `float` 参数 `pct`、`gain`、`offset`。添加 `scaled`，让 `raw ← pct`、`gain ← gain`、`offset ← offset`，把 `out` 接到浮点图元的 `value`。也可在向导逐行选来源。现在 `mk_hud_update_battery(0.25f, 8.0f, 20.0f)` 给出 `22.000`。入口不是预置函数，名称以头文件为准。
+4. **打包与导出**：先看 `include/mk_hud.h` 的真实签名和枚举。按诊断补齐参数，再保存 `.mkui`、导出 CMake 模块或直接导出源码。桌面端预览的是交付原文；浏览器只做预检。配置检查通过后仍须在目标工程编译。
 
-进一步阅读：[CMake 接入规范](cmake.md) · [`.mkui` 格式规范](mkui-format.md) · [mokairos-codegen 文档](../crates/mokairos-codegen/doc/README.md)
+[逐参数接入、命名、钩子与已验证实例](integration.md) · [CMake 接入](cmake.md) · [归档与旧稿](mkui-format.md) · [返回总纲](README.md)
